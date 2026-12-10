@@ -1,0 +1,193 @@
+name: Build SideLink iOS Container IPA
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'ios-container/**'
+      - '.github/workflows/build-ios-container.yml'
+
+jobs:
+  build-container:
+    name: Build SideLinkContainer.ipa & Pro (Xcode)
+    runs-on: macos-15
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Select Latest Xcode
+        run: |
+          ls -d /Applications/Xcode*.app || true
+          LATEST_XCODE=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1)
+          if [ -n "$LATEST_XCODE" ]; then
+            sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          fi
+          xcodebuild -version
+
+      - name: Prepare Container Dependencies (OpenSSL)
+        working-directory: ios-container
+        run: |
+          mkdir -p Dependencies
+          curl -fSL -o OpenSSL.xcframework.zip https://github.com/krzyzanowskim/OpenSSL/releases/download/3.6.5000/OpenSSL.xcframework.zip
+          unzip -q -o OpenSSL.xcframework.zip
+          rm -rf Dependencies/OpenSSL.xcframework OpenSSL.xcframework.zip
+          mv OpenSSL.xcframework Dependencies/OpenSSL.xcframework
+
+      - name: Archive SideLink Container
+        working-directory: ios-container
+        run: |
+          set -o pipefail
+          mkdir -p ../build
+          if ! xcodebuild archive \
+            -project LiveContainer.xcodeproj \
+            -scheme LiveContainer \
+            -archivePath ../build/SideLinkContainer.xcarchive \
+            -sdk iphoneos \
+            -arch arm64 \
+            -configuration Release \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" 2>&1 | tee ../build/xcodebuild.log; then
+            echo "===== XCODEBUILD ERRORS ====="
+            grep -n -E "(error:|fatal error:|Undefined symbols|ld:)" ../build/xcodebuild.log | tail -n 80 || true
+            exit 1
+          fi
+
+      - name: Upload Xcode Build Log on Failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SideLinkContainer-xcodebuild-log
+          path: build/xcodebuild.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Package Standard SideLinkContainer.ipa
+        run: |
+          mkdir -p build/ipa/Payload
+          ls -la build/SideLinkContainer.xcarchive/Products/Applications
+          cp -r build/SideLinkContainer.xcarchive/Products/Applications/*.app build/ipa/Payload/
+          rm -rf build/ipa/Payload/*.app/Frameworks/SideStoreSupport.framework || true
+          cd build/ipa
+          zip -r ../SideLinkContainer.ipa Payload -x "._*" -x ".DS_Store" -x "__MACOSX"
+          cd ../..
+          ls -lh build/SideLinkContainer.ipa
+
+      - name: Package SideLinkContainer-Pro.ipa (Built-in Self-Renew)
+        run: |
+          set -e
+          brew install ldid || true
+          mkdir -p build/ipa-pro/Payload build/pro-tmp
+          cp -r build/SideLinkContainer.xcarchive/Products/Applications/*.app build/ipa-pro/Payload/
+          APP_BUNDLE=$(ls -d build/ipa-pro/Payload/*.app | head -n 1)
+
+          curl -fSL -o build/pro-tmp/dylibify https://github.com/LiveContainer/dylibify/releases/download/1.0/dylibify
+          chmod +x build/pro-tmp/dylibify
+
+          curl -fSL -o build/pro-tmp/SideStore.ipa https://github.com/LiveContainer/SideStore/releases/download/nightly/SideStore.ipa
+          unzip -q -o build/pro-tmp/SideStore.ipa -d build/pro-tmp/ss
+
+          # Embed SideStoreApp.framework inside SideLink Container
+          mv build/pro-tmp/ss/Payload/SideStore.app "$APP_BUNDLE/Frameworks/SideStoreApp.framework"
+          ./build/pro-tmp/dylibify \
+            "$APP_BUNDLE/Frameworks/SideStoreApp.framework/SideStore" \
+            "$APP_BUNDLE/Frameworks/SideStoreApp.framework/SideStore.dylib"
+          rm -f "$APP_BUNDLE/Frameworks/SideStoreApp.framework/SideStore"
+          mv "$APP_BUNDLE/Frameworks/SideStoreApp.framework/SideStore.dylib" \
+             "$APP_BUNDLE/Frameworks/SideStoreApp.framework/SideStore"
+          ldid -S"" "$APP_BUNDLE/Frameworks/SideStoreApp.framework/SideStore"
+          cp ios-container/.github/sidelc/LCAppInfo.plist "$APP_BUNDLE/Frameworks/SideStoreApp.framework/"
+
+          # Patch Info.plist for AppGroups, URL schemes, and AppIntents
+          /usr/libexec/PlistBuddy -c 'Delete :ALTAppGroups' "$APP_BUNDLE/Info.plist" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c 'Add :ALTAppGroups array' "$APP_BUNDLE/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Add :ALTAppGroups: string group.com.SideStore.SideStore' "$APP_BUNDLE/Info.plist"
+
+          /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:1 dict" "$APP_BUNDLE/Info.plist"
+          /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:1:CFBundleURLName string com.sidelink.container.sidestoreurlscheme" "$APP_BUNDLE/Info.plist"
+          /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:1:CFBundleURLSchemes array" "$APP_BUNDLE/Info.plist"
+          /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:1:CFBundleURLSchemes:0 string sidestore" "$APP_BUNDLE/Info.plist"
+          /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:2 dict" "$APP_BUNDLE/Info.plist"
+          /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:2:CFBundleURLName string com.sidelink.container.sidestorebackupurlscheme" "$APP_BUNDLE/Info.plist"
+          /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:2:CFBundleURLSchemes array" "$APP_BUNDLE/Info.plist"
+          /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:2:CFBundleURLSchemes:0 string sidestore-com.sidelink.container" "$APP_BUNDLE/Info.plist"
+
+          /usr/libexec/PlistBuddy -c 'Delete :INIntentsSupported' "$APP_BUNDLE/Info.plist" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :INIntentsSupported array" "$APP_BUNDLE/Info.plist"
+          /usr/libexec/PlistBuddy -c "Add :INIntentsSupported:0 string RefreshAllIntent" "$APP_BUNDLE/Info.plist"
+          /usr/libexec/PlistBuddy -c "Add :INIntentsSupported:1 string ViewAppIntent" "$APP_BUNDLE/Info.plist"
+
+          /usr/libexec/PlistBuddy -c 'Delete :NSUserActivityTypes' "$APP_BUNDLE/Info.plist" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :NSUserActivityTypes array" "$APP_BUNDLE/Info.plist"
+          /usr/libexec/PlistBuddy -c "Add :NSUserActivityTypes:0 string RefreshAllIntent" "$APP_BUNDLE/Info.plist"
+          /usr/libexec/PlistBuddy -c "Add :NSUserActivityTypes:1 string ViewAppIntent" "$APP_BUNDLE/Info.plist"
+
+          /usr/libexec/PlistBuddy -c "Add :PreferenceSpecifiers:2 dict" "$APP_BUNDLE/Settings.bundle/Root.plist" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Set :PreferenceSpecifiers:2:Type PSToggleSwitchSpecifier" "$APP_BUNDLE/Settings.bundle/Root.plist" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Add :PreferenceSpecifiers:2:Type string PSToggleSwitchSpecifier" "$APP_BUNDLE/Settings.bundle/Root.plist" || true
+          /usr/libexec/PlistBuddy -c "Set :PreferenceSpecifiers:2:Title 'Open SideStore'" "$APP_BUNDLE/Settings.bundle/Root.plist" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Add :PreferenceSpecifiers:2:Title string 'Open SideStore'" "$APP_BUNDLE/Settings.bundle/Root.plist" || true
+          /usr/libexec/PlistBuddy -c "Set :PreferenceSpecifiers:2:Key LCOpenSideStore" "$APP_BUNDLE/Settings.bundle/Root.plist" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Add :PreferenceSpecifiers:2:Key string LCOpenSideStore" "$APP_BUNDLE/Settings.bundle/Root.plist" || true
+          /usr/libexec/PlistBuddy -c "Set :PreferenceSpecifiers:2:DefaultValue false" "$APP_BUNDLE/Settings.bundle/Root.plist" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Add :PreferenceSpecifiers:2:DefaultValue bool false" "$APP_BUNDLE/Settings.bundle/Root.plist" || true
+
+          # Copy SideStore Intents & bridge mangled names to SideStoreSupport
+          cp "$APP_BUNDLE/Frameworks/SideStoreApp.framework/Intents.intentdefinition" "$APP_BUNDLE/" 2>/dev/null || true
+          cp "$APP_BUNDLE/Frameworks/SideStoreApp.framework/ViewApp.intentdefinition" "$APP_BUNDLE/" 2>/dev/null || true
+          rm -rf "$APP_BUNDLE/Metadata.appintents"
+          cp -r "$APP_BUNDLE/Frameworks/SideStoreApp.framework/Metadata.appintents" "$APP_BUNDLE/Metadata.appintents"
+          sed -i '' 's/9SideStore20RefreshAllAppsIntentV/16SideStoreSupport20RefreshAllAppsIntentV/g' "$APP_BUNDLE/Metadata.appintents/extract.actionsdata"
+          sed -i '' 's/9SideStore26RefreshAllAppsWidgetIntentV/16SideStoreSupport26RefreshAllAppsWidgetIntentV/g' "$APP_BUNDLE/Metadata.appintents/extract.actionsdata"
+
+          # Wire AltWidgetExtension as LiveWidgetExtension
+          if [ -d "$APP_BUNDLE/Frameworks/SideStoreApp.framework/PlugIns/AltWidgetExtension.appex" ]; then
+            mv "$APP_BUNDLE/Frameworks/SideStoreApp.framework/PlugIns/AltWidgetExtension.appex" "$APP_BUNDLE/PlugIns/LiveWidgetExtension.appex"
+            /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.sidelink.container.LiveWidget" "$APP_BUNDLE/PlugIns/LiveWidgetExtension.appex/Info.plist"
+            /usr/libexec/PlistBuddy -c "Set :CFBundleExecutable LiveWidgetExtension" "$APP_BUNDLE/PlugIns/LiveWidgetExtension.appex/Info.plist"
+            mv "$APP_BUNDLE/PlugIns/LiveWidgetExtension.appex/AltWidgetExtension" "$APP_BUNDLE/PlugIns/LiveWidgetExtension.appex/LiveWidgetExtension"
+            ldid -Sios-container/.github/sidelc/LiveWidgetExtension_adhoc.xml "$APP_BUNDLE/PlugIns/LiveWidgetExtension.appex/LiveWidgetExtension"
+          fi
+
+          find build/ipa-pro/Payload -type d -name "_CodeSignature" -exec rm -rf {} + || true
+          cd build/ipa-pro
+          zip -r ../SideLinkContainer-Pro.ipa Payload -x "._*" -x ".DS_Store" -x "__MACOSX"
+          cd ../..
+          ls -lh build/SideLinkContainer-Pro.ipa
+
+      - name: Upload SideLinkContainer.ipa Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SideLinkContainer-ipa
+          path: build/SideLinkContainer.ipa
+          retention-days: 30
+
+      - name: Upload SideLinkContainer-Pro.ipa Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SideLinkContainer-Pro-ipa
+          path: build/SideLinkContainer-Pro.ipa
+          retention-days: 30
+
+      - name: Publish Standard GitHub Release
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create v1.0.0-container build/SideLinkContainer.ipa \
+            --title "SideLink Container iOS (Auto-Clone Edition)" \
+            --notes "SideLink iOS Container built with 1-tap App Clone, isolated multi-account Data Containers, USB P12 auto-import, and built-in SideLink Store source." \
+            || gh release upload v1.0.0-container build/SideLinkContainer.ipa --clobber || true
+
+      - name: Publish Pro Self-Renew GitHub Release
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create v1.0.0-container-pro build/SideLinkContainer-Pro.ipa \
+            --title "SideLink Container Pro (On-Device Self-Renew + LocalDevVPN)" \
+            --notes "SideLink Container Pro edition with built-in SideStore engine for on-device 7-day certificate renewal (LocalDevVPN + SideLink Pro Subscription)." \
+            || gh release upload v1.0.0-container-pro build/SideLinkContainer-Pro.ipa --clobber || true
