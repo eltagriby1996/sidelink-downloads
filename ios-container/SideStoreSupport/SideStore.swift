@@ -12,9 +12,9 @@ import UserNotifications
 @available(iOS 17.0, *)
 private func verifySideLinkProForRefresh() async throws {
     let defaults = UserDefaults.lcShared()
-    var key = (defaults.string(forKey: "SLProSubscriptionKey") ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-    var udid = (defaults.string(forKey: "SLProDeviceUdid") ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-    var apiBase = (defaults.string(forKey: "SLProApiBaseUrl") ?? "https://www.sidelinktool.me").trimmingCharacters(in: .whitespacesAndNewlines)
+    var key = (defaults?.string(forKey: "SLProSubscriptionKey") ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+    var udid = (defaults?.string(forKey: "SLProDeviceUdid") ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+    var apiBase = (defaults?.string(forKey: "SLProApiBaseUrl") ?? "https://www.sidelinktool.me").trimmingCharacters(in: .whitespacesAndNewlines)
 
     if let configUrl = UserDefaults.lcMainBundle().url(forResource: "SideLinkProConfig", withExtension: "plist"),
        let dict = NSDictionary(contentsOf: configUrl) as? [String: Any] {
@@ -53,10 +53,10 @@ private func verifySideLinkProForRefresh() async throws {
     ])
 
     let (data, _) = try await URLSession.shared.data(for: req)
-    guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+    let jsonObj: [String: Any]? = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    guard let json = jsonObj,
           (json["valid"] as? Bool) == true else {
-        let jsonObj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])
-        let reason = (jsonObj?["reason"] as? String) ?? "انتهت صلاحية اشتراك التجديد الذاتي. جدد الكود أو استخدم الكمبيوتر للتجديد المجاني."
+        let reason: String = (jsonObj?["reason"] as? String) ?? "انتهت صلاحية اشتراك التجديد الذاتي. جدد الكود أو استخدم الكمبيوتر للتجديد المجاني."
         throw NSError(domain: "SideLinkPro", code: 403, userInfo: [NSLocalizedDescriptionKey: reason])
     }
 }
