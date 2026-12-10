@@ -11,12 +11,12 @@ import UserNotifications
 
 @available(iOS 17.0, *)
 private func verifySideLinkProForRefresh() async throws {
-    let defaults = NSUserDefaults.lcSharedDefaults()
-    var key = (defaults?.string(forKey: "SLProSubscriptionKey") ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-    var udid = (defaults?.string(forKey: "SLProDeviceUdid") ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-    var apiBase = (defaults?.string(forKey: "SLProApiBaseUrl") ?? "https://www.sidelinktool.me").trimmingCharacters(in: .whitespacesAndNewlines)
+    let defaults = UserDefaults.lcShared()
+    var key = (defaults.string(forKey: "SLProSubscriptionKey") ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+    var udid = (defaults.string(forKey: "SLProDeviceUdid") ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+    var apiBase = (defaults.string(forKey: "SLProApiBaseUrl") ?? "https://www.sidelinktool.me").trimmingCharacters(in: .whitespacesAndNewlines)
 
-    if let configUrl = NSUserDefaults.lcMainBundle().url(forResource: "SideLinkProConfig", withExtension: "plist"),
+    if let configUrl = UserDefaults.lcMainBundle().url(forResource: "SideLinkProConfig", withExtension: "plist"),
        let dict = NSDictionary(contentsOf: configUrl) as? [String: Any] {
         if key.isEmpty, let k = dict["VipKey"] as? String {
             key = k.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()

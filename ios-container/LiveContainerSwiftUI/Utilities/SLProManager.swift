@@ -297,7 +297,7 @@ struct SLProRenewalSheet: View {
                 Section {
                     TextField("SL-VIP-XXXX-XXXX-XXXX", text: $keyInput)
                         .textInputAutocapitalization(.characters)
-                        .autocorrectionDisabled(true)
+                        .disableAutocorrection(true)
                         .font(.system(size: 14, weight: .semibold, design: .monospaced))
 
                     Button {
@@ -403,7 +403,7 @@ struct SLProRenewalSheet: View {
             .onAppear {
                 keyInput = proManager.subscriptionKey
                 Task {
-                    await proManager.verifySubscription()
+                    _ = await proManager.verifySubscription()
                 }
             }
             .alert("تنبيه الاشتراك", isPresented: $showAlert) {
