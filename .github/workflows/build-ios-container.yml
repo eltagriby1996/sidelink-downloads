@@ -50,10 +50,21 @@ jobs:
         env:
           IPHONEOS_DEPLOYMENT_TARGET: "15.0"
         run: |
-          cargo build --release --target aarch64-apple-ios
+          set -o pipefail
+          mkdir -p ../../build
+          cargo build --release --target aarch64-apple-ios 2>&1 | tee ../../build/rust-build.log
           mkdir -p ../Dependencies
           cp target/aarch64-apple-ios/release/libsl_renew.a ../Dependencies/libsl_renew.a
           ls -lh ../Dependencies/libsl_renew.a
+
+      - name: Upload Rust Build Log on Failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SideLinkRenewCore-rust-log
+          path: build/rust-build.log
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Prepare Container Dependencies (OpenSSL)
         working-directory: ios-container

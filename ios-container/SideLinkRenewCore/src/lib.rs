@@ -18,6 +18,7 @@ use isideload::auth::apple_account::{
     AppleAccount, TwoFactorCallbackParams, TwoFactorCallbackResponse,
 };
 use isideload::dev::developer_session::DeveloperSession;
+use isideload::dev::devices::DevicesApi;
 use isideload::sideload::builder::{ExtensionsBehavior, ExtensionsBehaviorSelection, MaxCertsBehavior};
 use isideload::sideload::install::{install_app, install_app_rsd};
 use isideload::sideload::{SideloaderBuilder, TeamSelection};
@@ -86,12 +87,12 @@ fn emit_progress(cb: SlProgressCb, ptr: SendPtr, pct: i32, msg: &str) {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn sl_renew_ping() -> *const c_char {
     c"SideLinkRenewCore ready".as_ptr()
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sl_string_free(ptr: *mut c_char) {
     if !ptr.is_null() {
         drop(unsafe { CString::from_raw(ptr) });
@@ -171,7 +172,9 @@ async fn login_apple_account(
         let ctx_ptr = ctx;
         async move {
             let Some(cb_fn) = cb else {
-                return Ok(TwoFactorCallbackResponse::Abort);
+                return Ok::<TwoFactorCallbackResponse, rootcause::Report>(
+                    TwoFactorCallbackResponse::Abort,
+                );
             };
             let prompt_str = serde_json::to_string(&TwoFaPromptPayload {
                 sms: params.sms,
@@ -184,7 +187,9 @@ async fn login_apple_account(
             let accepted = cb_fn(ctx_ptr.0, c_prompt, buf.as_mut_ptr() as *mut c_char, buf.len());
             unsafe { sl_string_free(c_prompt) };
             if accepted != 1 {
-                return Ok(TwoFactorCallbackResponse::Abort);
+                return Ok::<TwoFactorCallbackResponse, rootcause::Report>(
+                    TwoFactorCallbackResponse::Abort,
+                );
             }
             let code = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }
                 .to_string_lossy()
@@ -205,7 +210,7 @@ async fn login_apple_account(
         .map_err(|e| format!("فشل تسجيل دخول Apple ID: {e}"))
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sl_apple_login(
     apple_id: *const c_char,
     password: *const c_char,
@@ -255,7 +260,7 @@ pub unsafe extern "C" fn sl_apple_login(
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sl_self_renew_install(
     apple_id: *const c_char,
     password: *const c_char,
@@ -423,7 +428,7 @@ fn copy_app_bundle(src: &Path, dst: &Path) -> std::io::Result<()> {
 
 fn normalize_bundle_id_for_isideload(app_dir: &Path, team_id: &str) {
     let info_path = app_dir.join("Info.plist");
-    let Ok(mut dict) = plist::Dictionary::from_file(&info_path) else {
+    let Ok(mut dict): Result<plist::Dictionary, _> = plist::from_file(&info_path) else {
         return;
     };
     let suffix = format!(".{team_id}");

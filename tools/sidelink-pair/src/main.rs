@@ -140,7 +140,7 @@ async fn obtain_lockdown_pairing(
         .map_err(|e| format!("lockdown connect error: {e}"))?;
     let host_id = uuid::Uuid::new_v4().to_string().to_uppercase();
     let mut file = lockdown
-        .pair(host_id, buid, Some("SideLink".to_string()))
+        .pair(host_id, buid, Some("SideLink"))
         .await
         .map_err(|e| format!("lockdown pair error: {e}"))?;
     file.udid = Some(udid.to_string());
