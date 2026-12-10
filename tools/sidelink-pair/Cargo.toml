@@ -1,0 +1,26 @@
+[package]
+name = "sidelink-pair"
+version = "1.0.0"
+edition = "2021"
+description = "Generates Lockdown and iOS 17+/18+ Remote Pairing (RPPairing) records over USB for SideLink"
+
+[dependencies]
+idevice = { version = "0.1.68", default-features = false, features = [
+  "core_device_proxy",
+  "pair",
+  "remote_pairing",
+  "ring",
+  "rsd",
+  "tcp",
+  "tunnel_tcp_stack",
+  "usbmuxd",
+] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+uuid = { version = "1", features = ["v4"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = true
+

@@ -10,61 +10,8 @@ import AppIntents
 import UserNotifications
 
 @available(iOS 17.0, *)
-private func verifySideLinkProForRefresh() async throws {
-    let defaults = UserDefaults.lcShared()
-    var key = (defaults?.string(forKey: "SLProSubscriptionKey") ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-    var udid = (defaults?.string(forKey: "SLProDeviceUdid") ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-    var apiBase = (defaults?.string(forKey: "SLProApiBaseUrl") ?? "https://www.sidelinktool.me").trimmingCharacters(in: .whitespacesAndNewlines)
-
-    if let configUrl = UserDefaults.lcMainBundle().url(forResource: "SideLinkProConfig", withExtension: "plist"),
-       let dict = NSDictionary(contentsOf: configUrl) as? [String: Any] {
-        if key.isEmpty, let k = dict["VipKey"] as? String {
-            key = k.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        }
-        if udid.isEmpty, let u = dict["DeviceUdid"] as? String {
-            udid = u.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        }
-        if let b = dict["ApiBaseUrl"] as? String, !b.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            apiBase = b.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-    }
-
-    guard !key.isEmpty else {
-        throw NSError(domain: "SideLinkPro", code: 403, userInfo: [
-            NSLocalizedDescriptionKey: "يرجى تفعيل اشتراك SideLink Pro داخل تطبيق SideLink أولاً."
-        ])
-    }
-
-    let trimmedBase = apiBase.hasSuffix("/") ? String(apiBase.dropLast()) : apiBase
-    guard let url = URL(string: "\(trimmedBase)/api/mobile/pro-status") else {
-        throw NSError(domain: "SideLinkPro", code: 500, userInfo: [
-            NSLocalizedDescriptionKey: "Invalid SideLink Pro API URL."
-        ])
-    }
-
-    var req = URLRequest(url: url)
-    req.httpMethod = "POST"
-    req.timeoutInterval = 15
-    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    req.httpBody = try? JSONSerialization.data(withJSONObject: [
-        "key": key,
-        "udid": udid,
-        "bind": true
-    ])
-
-    let (data, _) = try await URLSession.shared.data(for: req)
-    let jsonObj: [String: Any]? = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-    guard let json = jsonObj,
-          (json["valid"] as? Bool) == true else {
-        let reason: String = (jsonObj?["reason"] as? String) ?? "انتهت صلاحية اشتراك التجديد الذاتي. جدد الكود أو استخدم الكمبيوتر للتجديد المجاني."
-        throw NSError(domain: "SideLinkPro", code: 403, userInfo: [NSLocalizedDescriptionKey: reason])
-    }
-}
-
-@available(iOS 17.0, *)
 func performIntentRefresh(identifier: String, mangledTypeName: String, intentProgress: Progress) async throws {
     intentProgress.totalUnitCount = 100
-    try await verifySideLinkProForRefresh()
     if UserDefaults.isSideStore() {
         try await SideStoreIntentCaller.shared.callRefreshIntent(mangledTypeName: mangledTypeName)
     } else {

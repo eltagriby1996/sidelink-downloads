@@ -67,11 +67,11 @@ static id SSSceneObserver;
 @implementation NSBundle(SideStoreHooks)
 
 + (NSString*)hook_appbundleIdentifier {
-    return NSUserDefaults.lcMainBundle.bundleIdentifier ?: @"com.sidelink.container";
+    return @"com.kdt.livecontainer";
 }
 
 + (NSString*)hook_storeAppBundleIdentifier {
-    return NSUserDefaults.lcMainBundle.bundleIdentifier ?: @"com.sidelink.container";
+    return @"com.kdt.livecontainer";
 }
 
 - (NSString*)hook_altstoreAppGroup {
@@ -191,89 +191,6 @@ static void SSInstallVersionWindow(UIWindowScene *windowScene)
 }
 
 
-static void SLVerifyProSubscriptionOnSideStoreLaunch(void) {
-    NSUserDefaults *shared = [NSUserDefaults lcSharedDefaults];
-    NSString *key = [[shared stringForKey:@"SLProSubscriptionKey"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
-    NSString *udid = [[shared stringForKey:@"SLProDeviceUdid"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
-    NSString *apiBase = [[shared stringForKey:@"SLProApiBaseUrl"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (apiBase.length == 0) {
-        apiBase = @"https://www.sidelinktool.me";
-    }
-
-    NSURL *configUrl = [NSUserDefaults.lcMainBundle URLForResource:@"SideLinkProConfig" withExtension:@"plist"];
-    if (configUrl) {
-        NSDictionary *dict = [NSDictionary dictionaryWithContentsOfURL:configUrl];
-        if (key.length == 0 && [dict[@"VipKey"] isKindOfClass:NSString.class]) {
-            key = [dict[@"VipKey"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        }
-        if (udid.length == 0 && [dict[@"DeviceUdid"] isKindOfClass:NSString.class]) {
-            udid = [dict[@"DeviceUdid"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        }
-        if ([dict[@"ApiBaseUrl"] isKindOfClass:NSString.class] && [dict[@"ApiBaseUrl"] length] > 0) {
-            apiBase = dict[@"ApiBaseUrl"];
-        }
-    }
-
-    void (^showExpiredAndExit)(NSString *) = ^(NSString *msg) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            UIWindowScene *activeScene = nil;
-            for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-                if ([scene isKindOfClass:UIWindowScene.class]) {
-                    activeScene = (UIWindowScene *)scene;
-                    break;
-                }
-            }
-            UIViewController *rootVC = activeScene.keyWindow.rootViewController;
-            while (rootVC.presentedViewController) {
-                rootVC = rootVC.presentedViewController;
-            }
-            if (!rootVC) {
-                [LCSharedUtils launchToGuestAppWithClassicMode:0];
-                return;
-            }
-            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"انتهى اشتراك التجديد الذاتي"
-                                                                           message:msg ?: @"يرجى تجديد اشتراك SideLink Pro أو استخدام الكمبيوتر للتجديد المجاني."
-                                                                    preferredStyle:UIAlertControllerStyleAlert];
-            [alert addAction:[UIAlertAction actionWithTitle:@"العودة إلى SideLink"
-                                                      style:UIAlertActionStyleDefault
-                                                    handler:^(__unused UIAlertAction *action) {
-                [LCSharedUtils launchToGuestAppWithClassicMode:0];
-            }]];
-            [rootVC presentViewController:alert animated:YES completion:nil];
-        });
-    };
-
-    if (key.length == 0) {
-        showExpiredAndExit(@"يرجى إدخال كود اشتراك SideLink Pro أولاً.");
-        return;
-    }
-
-    if ([apiBase hasSuffix:@"/"]) {
-        apiBase = [apiBase substringToIndex:apiBase.length - 1];
-    }
-    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"%@/api/mobile/pro-status", apiBase]];
-    if (!url) return;
-
-    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
-    req.HTTPMethod = @"POST";
-    req.timeoutInterval = 12.0;
-    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-    req.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{
-        @"key": key.uppercaseString,
-        @"udid": udid.uppercaseString,
-        @"bind": @YES
-    } options:0 error:nil];
-
-    [[NSURLSession.sharedSession dataTaskWithRequest:req completionHandler:^(NSData *data, __unused NSURLResponse *resp, NSError *error) {
-        if (error || !data) return;
-        NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        if (![json isKindOfClass:NSDictionary.class] || ![json[@"valid"] boolValue]) {
-            NSString *reason = [json[@"reason"] isKindOfClass:NSString.class] ? json[@"reason"] : nil;
-            showExpiredAndExit(reason);
-        }
-    }] resume];
-}
-
 void installSideStoreHooks(void) {
 
     swizzleClassMethod(NSBundle.class, @selector(appbundleIdentifier), @selector(hook_appbundleIdentifier));
@@ -307,8 +224,7 @@ void installSideStoreHooks(void) {
                 SSInstallVersionWindow((UIWindowScene *)scene);
             }
         }];
-
-        SLVerifyProSubscriptionOnSideStoreLaunch();
+        
         
         
     }

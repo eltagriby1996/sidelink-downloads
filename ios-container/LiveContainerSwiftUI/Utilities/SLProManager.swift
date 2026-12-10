@@ -1,6 +1,49 @@
 import Foundation
 import SwiftUI
 import UIKit
+import Security
+import Darwin
+#if canImport(AppIntents)
+import AppIntents
+#endif
+
+private final class SLRenewCallbackBridge {
+    weak var manager: SLProManager?
+    init(manager: SLProManager) {
+        self.manager = manager
+    }
+}
+
+private let slProgressCallback: sl_progress_cb_t = { ctx, percent, messagePtr in
+    guard let ctx else { return }
+    let bridge = Unmanaged<SLRenewCallbackBridge>.fromOpaque(ctx).takeUnretainedValue()
+    let message = messagePtr.map { String(cString: $0) } ?? ""
+    Task { @MainActor in
+        bridge.manager?.renewProgress = Double(max(0, min(100, Int(percent)))) / 100.0
+        if !message.isEmpty {
+            bridge.manager?.renewStatusText = message
+        }
+    }
+}
+
+private let slTwoFaCallback: sl_twofa_cb_t = { ctx, promptJsonPtr, outBuf, bufLen in
+    guard let ctx, let outBuf, bufLen > 1 else { return 0 }
+    let bridge = Unmanaged<SLRenewCallbackBridge>.fromOpaque(ctx).takeUnretainedValue()
+    guard let manager = bridge.manager else { return 0 }
+    let promptJson = promptJsonPtr.map { String(cString: $0) } ?? "{}"
+    guard let code = manager.requestTwoFactorCodeBlocking(promptJson: promptJson) else {
+        return 0
+    }
+    let clean = code.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !clean.isEmpty else { return 0 }
+    let utf8 = Array(clean.utf8)
+    let copyCount = min(utf8.count, Int(bufLen) - 1)
+    for idx in 0..<copyCount {
+        outBuf[idx] = CChar(bitPattern: utf8[idx])
+    }
+    outBuf[copyCount] = 0
+    return 1
+}
 
 final class SLProManager: ObservableObject {
     static let shared = SLProManager()
@@ -8,9 +51,12 @@ final class SLProManager: ObservableObject {
     private static let proKeyDefaultsKey = "SLProSubscriptionKey"
     private static let proUdidDefaultsKey = "SLProDeviceUdid"
     private static let proBaseUrlDefaultsKey = "SLProApiBaseUrl"
-    private static let proLastVerifiedDefaultsKey = "SLProLastVerifiedTimestamp"
     private static let proExpiresAtDefaultsKey = "SLProExpiresAtIso"
+    private static let appleEmailDefaultsKey = "SLProAppleIdEmail"
+    private static let appleSavedFlagKey = "SLProAppleIdVerified"
+    private static let keychainService = "com.sidelink.container.pro.appleid"
     private static let defaultApiBaseUrl = "https://www.sidelinktool.me"
+    private static let defaultVpnTargetIp = "10.7.0.1"
 
     static let localDevVpnAppStoreUrl = "https://apps.apple.com/app/localdevvpn/id6755608044"
 
@@ -20,21 +66,96 @@ final class SLProManager: ObservableObject {
     @Published var expiresAtIso: String? = nil
     @Published var daysRemaining: Int? = nil
     @Published var hoursRemaining: Int? = nil
-    @Published var anisetteUrl: String? = nil
     @Published var subscriptionKey: String = ""
     @Published var deviceUdid: String = ""
+
+    @Published var appleEmail: String = ""
+    @Published var applePassword: String = ""
+    @Published var hasSavedAppleCredentials: Bool = false
+    @Published var isAppleAuthenticated: Bool = false
+
+    @Published var isRenewing: Bool = false
+    @Published var isSigningInApple: Bool = false
+    @Published var renewProgress: Double = 0.0
+    @Published var renewStatusText: String = ""
+    @Published var lastRenewSucceeded: Bool? = nil
+    @Published var vpnActive: Bool = false
+    @Published var hasRemotePairing: Bool = false
+    @Published var hasLockdownPairing: Bool = false
+
+    @Published var twoFaPromptPresented: Bool = false
+    @Published var twoFaPromptHint: String = "أدخل رمز التحقق المكوّن من 6 أرقام المرسل لأجهزتك."
+    @Published var twoFaCodeInput: String = ""
+
+    private let twoFaLock = NSLock()
+    private var twoFaSemaphore: DispatchSemaphore?
+    private var pendingTwoFaCode: String?
 
     private init() {
         loadBundledConfigIfNeeded()
         installBundledPairingIfNeeded()
+        loadSavedAppleCredentials()
+        refreshEnvironmentState()
     }
 
     var apiBaseUrl: String {
-        let saved = LCUtils.appGroupUserDefault.string(forKey: Self.proBaseUrlDefaultsKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let saved = LCUtils.appGroupUserDefault.string(forKey: Self.proBaseUrlDefaultsKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         if let saved, !saved.isEmpty {
             return saved.hasSuffix("/") ? String(saved.dropLast()) : saved
         }
         return Self.defaultApiBaseUrl
+    }
+
+    var renewStorageDirectory: URL {
+        let dir = LCPath.docPath.appendingPathComponent("SideLinkRenewStore", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    var pairingDirectory: URL {
+        let dir = LCPath.docPath.appendingPathComponent("SideLinkPairing", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    var remotePairingFileUrl: URL {
+        pairingDirectory.appendingPathComponent("SideLinkRemotePairing.plist")
+    }
+
+    var lockdownPairingFileUrl: URL {
+        pairingDirectory.appendingPathComponent("ALTPairingFile.plist")
+    }
+
+    func refreshEnvironmentState() {
+        vpnActive = checkLocalDevVpnActive()
+        hasRemotePairing = FileManager.default.fileExists(atPath: remotePairingFileUrl.path)
+        hasLockdownPairing = FileManager.default.fileExists(atPath: lockdownPairingFileUrl.path)
+    }
+
+    func checkLocalDevVpnActive() -> Bool {
+        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrPtr) == 0, let firstAddr = ifaddrPtr else {
+            return false
+        }
+        defer { freeifaddrs(ifaddrPtr) }
+
+        var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
+        while let current = ptr {
+            let addr = current.pointee
+            let name = String(cString: addr.ifa_name)
+            if name.hasPrefix("utun"), let sa = addr.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) {
+                var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(sa, socklen_t(sa.pointee.sa_len), &hostname, socklen_t(hostname.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    let ip = String(cString: hostname)
+                    if ip.hasPrefix("10.7.") {
+                        return true
+                    }
+                }
+            }
+            ptr = addr.ifa_next
+        }
+        return false
     }
 
     func loadBundledConfigIfNeeded() {
@@ -58,7 +179,9 @@ final class SLProManager: ObservableObject {
             }
         }
 
-        subscriptionKey = (defaults.string(forKey: Self.proKeyDefaultsKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        subscriptionKey = (defaults.string(forKey: Self.proKeyDefaultsKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased()
         deviceUdid = resolveDeviceUdid()
         expiresAtIso = defaults.string(forKey: Self.proExpiresAtDefaultsKey)
     }
@@ -71,8 +194,7 @@ final class SLProManager: ObservableObject {
         }
 
         let pairingCandidates: [URL] = [
-            LCPath.docPath.appendingPathComponent("SideStore/Documents/ALTPairingFile.plist"),
-            LCPath.docPath.appendingPathComponent("SideStore/Documents/ALTPairingFile.mobiledevicepairing"),
+            lockdownPairingFileUrl,
             LCPath.docPath.appendingPathComponent("ALTPairingFile.plist"),
             Bundle.main.bundleURL.appendingPathComponent("ALTPairingFile.plist"),
             Bundle.main.bundleURL.appendingPathComponent("ALTPairingFile.mobiledevicepairing"),
@@ -96,31 +218,33 @@ final class SLProManager: ObservableObject {
 
     func installBundledPairingIfNeeded() {
         let fm = FileManager.default
-        let bundledSources: [(ext: String, data: Data)] = ["plist", "mobiledevicepairing"].compactMap { ext in
-            guard let url = Bundle.main.url(forResource: "ALTPairingFile", withExtension: ext),
-                  let data = try? Data(contentsOf: url),
-                  !data.isEmpty else {
-                return nil
-            }
-            return (ext, data)
-        }
+        let _ = pairingDirectory
 
-        guard let primaryData = bundledSources.first?.data else {
-            return
-        }
-
-        let sideStoreDocs = LCPath.docPath.appendingPathComponent("SideStore/Documents", isDirectory: true)
-        try? fm.createDirectory(at: sideStoreDocs, withIntermediateDirectories: true)
-
-        let destinations: [URL] = [
-            sideStoreDocs.appendingPathComponent("ALTPairingFile.mobiledevicepairing"),
-            sideStoreDocs.appendingPathComponent("ALTPairingFile.plist"),
-            LCPath.lcGroupDocPath.appendingPathComponent("ALTPairingFile.mobiledevicepairing"),
+        // 1. RemotePairing plist (iOS 17.4+ / 18+ RSD tunnel over LocalDevVPN)
+        let rpCandidates: [URL?] = [
+            Bundle.main.url(forResource: "SideLinkRemotePairing", withExtension: "plist"),
+            Bundle.main.url(forResource: "RPPairing", withExtension: "plist"),
         ]
-
-        for dest in destinations where !fm.fileExists(atPath: dest.path) {
-            try? primaryData.write(to: dest, options: .atomic)
+        if let rpSource = rpCandidates.compactMap({ $0 }).first,
+           let rpData = try? Data(contentsOf: rpSource),
+           !rpData.isEmpty,
+           !fm.fileExists(atPath: remotePairingFileUrl.path) {
+            try? rpData.write(to: remotePairingFileUrl, options: .atomic)
         }
+
+        // 2. Traditional Lockdown pairing plist fallback
+        let lockdownCandidates: [URL?] = [
+            Bundle.main.url(forResource: "ALTPairingFile", withExtension: "plist"),
+            Bundle.main.url(forResource: "ALTPairingFile", withExtension: "mobiledevicepairing"),
+        ]
+        if let ldSource = lockdownCandidates.compactMap({ $0 }).first,
+           let ldData = try? Data(contentsOf: ldSource),
+           !ldData.isEmpty,
+           !fm.fileExists(atPath: lockdownPairingFileUrl.path) {
+            try? ldData.write(to: lockdownPairingFileUrl, options: .atomic)
+        }
+
+        refreshEnvironmentState()
     }
 
     func saveSubscriptionKey(_ rawKey: String) {
@@ -129,6 +253,150 @@ final class SLProManager: ObservableObject {
         LCUtils.appGroupUserDefault.set(clean, forKey: Self.proKeyDefaultsKey)
         LCUtils.appGroupUserDefault.synchronize()
     }
+
+    // MARK: - Keychain Apple ID Credentials
+
+    func loadSavedAppleCredentials() {
+        let defaults = LCUtils.appGroupUserDefault
+        let savedEmail = (defaults.string(forKey: Self.appleEmailDefaultsKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        appleEmail = savedEmail
+        isAppleAuthenticated = defaults.bool(forKey: Self.appleSavedFlagKey)
+
+        if !savedEmail.isEmpty, let pwd = readPasswordFromKeychain(account: savedEmail) {
+            applePassword = pwd
+            hasSavedAppleCredentials = true
+        } else {
+            hasSavedAppleCredentials = false
+        }
+    }
+
+    func saveAppleCredentials(email: String, password: String, verified: Bool) {
+        let cleanEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanEmail.isEmpty, !password.isEmpty else { return }
+        LCUtils.appGroupUserDefault.set(cleanEmail, forKey: Self.appleEmailDefaultsKey)
+        LCUtils.appGroupUserDefault.set(verified, forKey: Self.appleSavedFlagKey)
+        LCUtils.appGroupUserDefault.synchronize()
+        writePasswordToKeychain(account: cleanEmail, password: password)
+        appleEmail = cleanEmail
+        applePassword = password
+        hasSavedAppleCredentials = true
+        isAppleAuthenticated = verified
+    }
+
+    func clearSavedAppleCredentials() {
+        let existingEmail = appleEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !existingEmail.isEmpty {
+            deletePasswordFromKeychain(account: existingEmail)
+        }
+        LCUtils.appGroupUserDefault.removeObject(forKey: Self.appleEmailDefaultsKey)
+        LCUtils.appGroupUserDefault.set(false, forKey: Self.appleSavedFlagKey)
+        LCUtils.appGroupUserDefault.synchronize()
+        applePassword = ""
+        hasSavedAppleCredentials = false
+        isAppleAuthenticated = false
+    }
+
+    private func writePasswordToKeychain(account: String, password: String) {
+        guard let data = password.data(using: .utf8) else { return }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.keychainService,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(query as CFDictionary)
+        var item = query
+        item[kSecValueData as String] = data
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        SecItemAdd(item as CFDictionary, nil)
+    }
+
+    private func readPasswordFromKeychain(account: String) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.keychainService,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data else {
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private func deletePasswordFromKeychain(account: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.keychainService,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+
+    // MARK: - 2FA Semaphore Bridge
+
+    func requestTwoFactorCodeBlocking(promptJson: String) -> String? {
+        var hint = "أدخل رمز التحقق المكوّن من 6 أرقام من Apple."
+        if let data = promptJson.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let lastErr = obj["last_error"] as? String, !lastErr.isEmpty {
+                hint = "الرمز غير صحيح (\(lastErr)). أعد إدخال رمز التحقق:"
+            } else if (obj["sms"] as? Bool) == true {
+                hint = "أدخل رمز التحقق المرسل عبر رسالة SMS إلى رقمك الموثوق:"
+            }
+        }
+
+        let semaphore = DispatchSemaphore(value: 0)
+        twoFaLock.lock()
+        twoFaSemaphore = semaphore
+        pendingTwoFaCode = nil
+        twoFaLock.unlock()
+
+        Task { @MainActor in
+            self.twoFaPromptHint = hint
+            self.twoFaCodeInput = ""
+            self.twoFaPromptPresented = true
+        }
+
+        _ = semaphore.wait(timeout: .now() + 180)
+
+        twoFaLock.lock()
+        let code = pendingTwoFaCode
+        twoFaSemaphore = nil
+        pendingTwoFaCode = nil
+        twoFaLock.unlock()
+
+        Task { @MainActor in
+            self.twoFaPromptPresented = false
+        }
+        return code
+    }
+
+    @MainActor
+    func submitTwoFactorCode() {
+        let clean = twoFaCodeInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        twoFaLock.lock()
+        pendingTwoFaCode = clean.isEmpty ? nil : clean
+        let sem = twoFaSemaphore
+        twoFaLock.unlock()
+        twoFaPromptPresented = false
+        sem?.signal()
+    }
+
+    @MainActor
+    func cancelTwoFactorPrompt() {
+        twoFaLock.lock()
+        pendingTwoFaCode = nil
+        let sem = twoFaSemaphore
+        twoFaLock.unlock()
+        twoFaPromptPresented = false
+        sem?.signal()
+    }
+
+    // MARK: - Server Subscription Verification
 
     func verifySubscription(keyOverride: String? = nil) async -> (authorized: Bool, message: String) {
         await MainActor.run {
@@ -139,7 +407,9 @@ final class SLProManager: ObservableObject {
             isChecking = true
         }
 
-        let activeKey = (keyOverride ?? subscriptionKey).trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let activeKey = (keyOverride ?? subscriptionKey)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased()
         let udid = resolveDeviceUdid()
 
         guard !activeKey.isEmpty else {
@@ -186,11 +456,10 @@ final class SLProManager: ObservableObject {
             }
 
             let valid = (json["valid"] as? Bool) ?? false
-            let reason = (json["reason"] as? String) ?? (valid ? "الاشتراك ساري والخدمة مفعلة." : "انتهت صلاحية الاشتراك.")
+            let reason = (json["reason"] as? String) ?? (valid ? "اشتراك Pro ساري والخدمة مفعلة." : "انتهت صلاحية الاشتراك.")
             let expIso = json["expiresAt"] as? String
             let days = json["daysRemaining"] as? Int
             let hours = json["hoursRemaining"] as? Int
-            let aniUrl = json["anisetteUrl"] as? String
 
             await MainActor.run {
                 isChecking = false
@@ -198,25 +467,14 @@ final class SLProManager: ObservableObject {
                 expiresAtIso = expIso
                 daysRemaining = days
                 hoursRemaining = hours
-                anisetteUrl = aniUrl
                 statusMessage = reason
-                if valid {
-                    LCUtils.appGroupUserDefault.set(Date().timeIntervalSince1970, forKey: Self.proLastVerifiedDefaultsKey)
-                    if let expIso {
-                        LCUtils.appGroupUserDefault.set(expIso, forKey: Self.proExpiresAtDefaultsKey)
-                    } else {
-                        LCUtils.appGroupUserDefault.removeObject(forKey: Self.proExpiresAtDefaultsKey)
-                    }
-                    if let bound = json["boundUdid"] as? String, !bound.isEmpty {
-                        deviceUdid = bound
-                        LCUtils.appGroupUserDefault.set(bound, forKey: Self.proUdidDefaultsKey)
-                    }
-                    LCUtils.appGroupUserDefault.synchronize()
+                if let expIso {
+                    LCUtils.appGroupUserDefault.set(expIso, forKey: Self.proExpiresAtDefaultsKey)
                 }
             }
             return (valid, reason)
         } catch {
-            let msg = "تعذر الاتصال بسيرفر التحقق: \(error.localizedDescription)"
+            let msg = "تعذر الاتصال بخادم الاشتراك: \(error.localizedDescription)"
             await MainActor.run {
                 isChecking = false
                 isAuthorized = false
@@ -226,212 +484,491 @@ final class SLProManager: ObservableObject {
         }
     }
 
-    func openLocalDevVPN() {
-        if let appUrl = URL(string: Self.localDevVpnAppStoreUrl) {
-            UIApplication.shared.open(appUrl)
+    // MARK: - Native Rust Apple Login & Self-Renewal
+
+    func signInAppleId(email: String, password: String) async -> (success: Bool, message: String) {
+        let cleanEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanEmail.isEmpty, !password.isEmpty else {
+            return (false, "أدخل بريد Apple ID وكلمة المرور أولاً.")
+        }
+
+        let sub = await verifySubscription()
+        guard sub.authorized else {
+            await MainActor.run {
+                renewStatusText = sub.message
+                lastRenewSucceeded = false
+            }
+            return (false, sub.message)
+        }
+
+        await MainActor.run {
+            isSigningInApple = true
+            renewStatusText = "جاري التحقق من حساب Apple ID..."
+            lastRenewSucceeded = nil
+        }
+
+        let keyCopy = subscriptionKey
+        let udidCopy = resolveDeviceUdid()
+        let baseUrlCopy = apiBaseUrl
+        let storagePathCopy = renewStorageDirectory.path
+        let bridge = SLRenewCallbackBridge(manager: self)
+
+        let result: (Int32, String) = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let ctxPtr = Unmanaged.passRetained(bridge).toOpaque()
+                defer { Unmanaged<SLRenewCallbackBridge>.fromOpaque(ctxPtr).release() }
+
+                var outMsgPtr: UnsafeMutablePointer<CChar>? = nil
+                let rc = cleanEmail.withCString { emailC in
+                    password.withCString { passC in
+                        keyCopy.withCString { keyC in
+                            udidCopy.withCString { udidC in
+                                baseUrlCopy.withCString { urlC in
+                                    storagePathCopy.withCString { storC in
+                                        sl_apple_login(emailC, passC, keyC, udidC, urlC, storC, slTwoFaCallback, ctxPtr, &outMsgPtr)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let msg: String
+                if let outMsgPtr {
+                    msg = String(cString: outMsgPtr)
+                    sl_string_free(outMsgPtr)
+                } else {
+                    msg = rc == 0 ? "تم تسجيل دخول Apple ID بنجاح." : "فشل تسجيل الدخول."
+                }
+                continuation.resume(returning: (rc, msg))
+            }
+        }
+
+        let ok = (result.0 == 0)
+        await MainActor.run {
+            isSigningInApple = false
+            renewStatusText = result.1
+            lastRenewSucceeded = ok
+            if ok {
+                saveAppleCredentials(email: cleanEmail, password: password, verified: true)
+            }
+        }
+        return (ok, result.1)
+    }
+
+    func runNativeSelfRenew() async -> (success: Bool, message: String) {
+        let email = appleEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        let password = applePassword
+        guard !email.isEmpty, !password.isEmpty else {
+            let msg = "احفظ حساب Apple ID وكلمة المرور أولاً قبل بدء التجديد."
+            await MainActor.run {
+                renewStatusText = msg
+                lastRenewSucceeded = false
+            }
+            return (false, msg)
+        }
+
+        let sub = await verifySubscription()
+        guard sub.authorized else {
+            await MainActor.run {
+                renewStatusText = sub.message
+                lastRenewSucceeded = false
+            }
+            return (false, sub.message)
+        }
+
+        await MainActor.run {
+            installBundledPairingIfNeeded()
+            refreshEnvironmentState()
+            isRenewing = true
+            renewProgress = 0.04
+            renewStatusText = "جاري تجهيز التجديد عبر LocalDevVPN..."
+            lastRenewSucceeded = nil
+        }
+
+        let keyCopy = subscriptionKey
+        let udidCopy = resolveDeviceUdid()
+        let baseUrlCopy = apiBaseUrl
+        let storagePathCopy = renewStorageDirectory.path
+        let bundleAppPathCopy = Bundle.main.bundlePath
+        let rpPathCopy = FileManager.default.fileExists(atPath: remotePairingFileUrl.path) ? remotePairingFileUrl.path : ""
+        let ldPathCopy = FileManager.default.fileExists(atPath: lockdownPairingFileUrl.path) ? lockdownPairingFileUrl.path : ""
+        let targetIpCopy = Self.defaultVpnTargetIp
+        let bridge = SLRenewCallbackBridge(manager: self)
+
+        let result: (Int32, String) = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let ctxPtr = Unmanaged.passRetained(bridge).toOpaque()
+                defer { Unmanaged<SLRenewCallbackBridge>.fromOpaque(ctxPtr).release() }
+
+                var outMsgPtr: UnsafeMutablePointer<CChar>? = nil
+                let rc = email.withCString { emailC in
+                    password.withCString { passC in
+                        keyCopy.withCString { keyC in
+                            udidCopy.withCString { udidC in
+                                baseUrlCopy.withCString { urlC in
+                                    storagePathCopy.withCString { storC in
+                                        bundleAppPathCopy.withCString { appC in
+                                            rpPathCopy.withCString { rpC in
+                                                ldPathCopy.withCString { ldC in
+                                                    targetIpCopy.withCString { ipC in
+                                                        sl_self_renew_install(
+                                                            emailC,
+                                                            passC,
+                                                            keyC,
+                                                            udidC,
+                                                            urlC,
+                                                            storC,
+                                                            appC,
+                                                            rpC,
+                                                            ldC,
+                                                            ipC,
+                                                            slTwoFaCallback,
+                                                            slProgressCallback,
+                                                            ctxPtr,
+                                                            &outMsgPtr
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let msg: String
+                if let outMsgPtr {
+                    msg = String(cString: outMsgPtr)
+                    sl_string_free(outMsgPtr)
+                } else {
+                    msg = rc == 0 ? "تم تجديد SideLink بنجاح لمدة 7 أيام جديدة." : "تعذر إتمام التجديد."
+                }
+                continuation.resume(returning: (rc, msg))
+            }
+        }
+
+        let ok = (result.0 == 0)
+        await MainActor.run {
+            isRenewing = false
+            renewProgress = ok ? 1.0 : renewProgress
+            renewStatusText = result.1
+            lastRenewSucceeded = ok
+            if ok {
+                saveAppleCredentials(email: email, password: password, verified: true)
+            }
+            refreshEnvironmentState()
+        }
+        return (ok, result.1)
+    }
+
+    func openLocalDevVpnOrStore() {
+        let schemeCandidates = [
+            URL(string: "localdevvpn://"),
+            URL(string: "LocalDevVPN://"),
+            URL(string: Self.localDevVpnAppStoreUrl),
+        ].compactMap { $0 }
+
+        func tryOpen(_ idx: Int) {
+            guard idx < schemeCandidates.count else { return }
+            UIApplication.shared.open(schemeCandidates[idx], options: [:]) { success in
+                if !success {
+                    tryOpen(idx + 1)
+                }
+            }
+        }
+        tryOpen(0)
+    }
+
+    func openAppleShortcuts() {
+        if let url = URL(string: "shortcuts://") {
+            UIApplication.shared.open(url, options: [:], completionHandler: nil)
         }
     }
 
-    var formattedRemainingText: String {
-        if let days = daysRemaining, let hours = hoursRemaining {
-            if days > 0 {
-                return "متبقي \(days) يوم"
-            }
-            return "متبقي \(max(0, hours)) ساعة"
+    var remainingText: String {
+        if let days = daysRemaining {
+            if days > 3650 { return "مدى الحياة" }
+            if days >= 1 { return "\(days) يوم" }
         }
-        if isAuthorized && (expiresAtIso == nil || expiresAtIso?.isEmpty == true) {
-            return "اشتراك مدى الحياة"
+        if let hours = hoursRemaining {
+            return "\(max(1, hours)) ساعة"
         }
-        return statusMessage.isEmpty ? "يتطلب التحقق عبر الإنترنت" : statusMessage
+        return isAuthorized ? "مفعل" : "غير مفعل"
     }
 }
+
+#if canImport(AppIntents)
+@available(iOS 16.0, *)
+struct SideLinkSelfRenewIntent: AppIntent {
+    static var title: LocalizedStringResource = "تجديد SideLink التلقائي"
+    static var description = IntentDescription("يتحقق من اشتراك SideLink Pro ويجدد الشهادة والتطبيقات تلقائياً عبر LocalDevVPN.")
+    static var openAppWhenRun: Bool = false
+
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        let auth = await SLProManager.shared.verifySubscription()
+        guard auth.authorized else {
+            return .result(dialog: IntentDialog("اشتراك Pro غير مفعل: \(auth.message)"))
+        }
+        let result = await SLProManager.shared.runNativeSelfRenew()
+        return .result(dialog: IntentDialog("\(result.message)"))
+    }
+}
+#endif
 
 struct SLProRenewalSheet: View {
     @ObservedObject private var proManager = SLProManager.shared
     @Environment(\.dismiss) private var dismiss
-
     @State private var keyInput: String = ""
-    @State private var isLaunchingSideStore: Bool = false
-    @State private var copiedAnisette: Bool = false
-    @State private var alertMessage: String = ""
-    @State private var showAlert: Bool = false
+    @State private var emailInput: String = ""
+    @State private var passwordInput: String = ""
 
     var body: some View {
         NavigationView {
             Form {
                 Section {
                     HStack(spacing: 12) {
-                        Image(systemName: proManager.isAuthorized ? "checkmark.seal.fill" : "crown.fill")
-                            .font(.system(size: 28))
-                            .foregroundColor(proManager.isAuthorized ? .green : .orange)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(proManager.isAuthorized ? "اشتراك التجديد الذاتي مفعل" : "تفعيل التجديد الذاتي (Pro)")
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 12)
+                                .fill(proManager.isAuthorized ? Color.green.opacity(0.16) : Color.orange.opacity(0.16))
+                                .frame(width: 44, height: 44)
+                            Image(systemName: proManager.isAuthorized ? "checkmark.seal.fill" : "crown.fill")
+                                .foregroundColor(proManager.isAuthorized ? .green : .orange)
+                                .font(.title2)
+                        }
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("SideLink Pro Self-Renew")
                                 .font(.headline)
-                            Text(proManager.formattedRemainingText)
-                                .font(.caption)
-                                .foregroundColor(proManager.isAuthorized ? .green : .secondary)
-                        }
-                        Spacer()
-                        if proManager.isChecking {
-                            ProgressView()
-                        }
-                    }
-
-                    if !proManager.deviceUdid.isEmpty {
-                        HStack {
-                            Text("معرّف الجهاز (UDID)")
+                            Text(proManager.isAuthorized ? "الاشتراك ساري (\(proManager.remainingText))" : "أدخل كود الاشتراك لتفعيل التجديد من الآيفون")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
-                            Spacer()
-                            Text(proManager.deviceUdid)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundColor(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
                         }
-                    }
-                } header: {
-                    Text("حالة اشتراك SideLink Pro")
-                }
-
-                Section {
-                    TextField("SL-VIP-XXXX-XXXX-XXXX", text: $keyInput)
-                        .textInputAutocapitalization(.characters)
-                        .disableAutocorrection(true)
-                        .font(.system(size: 14, weight: .semibold, design: .monospaced))
-
-                    Button {
-                        Task {
-                            let res = await proManager.verifySubscription(keyOverride: keyInput)
-                            if !res.authorized {
-                                alertMessage = res.message
-                                showAlert = true
-                            }
-                        }
-                    } label: {
-                        HStack {
-                            Image(systemName: "key.fill")
-                            Text(proManager.isChecking ? "جاري التحقق..." : "تحقق وتفعيل الكود")
-                        }
-                    }
-                    .disabled(proManager.isChecking)
-                } header: {
-                    Text("كود الاشتراك (يوم / أسبوع / شهر)")
-                } footer: {
-                    Text("عند انتهاء الاشتراك، يمكنك تجديد الكود وإدخاله هنا أو الاستمرار في التجديد مجاناً عبر برنامج الويندوز.")
-                }
-
-                Section {
-                    Button {
-                        proManager.openLocalDevVPN()
-                    } label: {
-                        HStack {
-                            Image(systemName: "shield.lefthalf.filled")
-                                .foregroundColor(.blue)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("تثبيت / فتح تطبيق LocalDevVPN")
-                                    .foregroundColor(.primary)
-                                Text("شغّل LocalDevVPN قبل التجديد واغلقه بعدها مباشرة")
-                                    .font(.caption2)
-                                    .foregroundColor(.secondary)
-                            }
-                            Spacer()
-                            Image(systemName: "arrow.up.right.square")
-                                .foregroundColor(.blue)
-                        }
-                    }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("تجديد أوتوماتيك بدون فتح VPN يدوياً (Shortcuts):")
-                            .font(.caption.bold())
-                        Text("1. Set VPN -> Connect (LocalDevVPN)\n2. SideLink -> Refresh All Apps\n3. Set VPN -> Disconnect (LocalDevVPN)")
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundColor(.secondary)
                     }
                     .padding(.vertical, 4)
 
-                    if let aniUrl = proManager.anisetteUrl, proManager.isAuthorized {
-                        Button {
-                            UIPasteboard.general.string = aniUrl
-                            copiedAnisette = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                                copiedAnisette = false
-                            }
-                        } label: {
-                            HStack {
-                                Image(systemName: copiedAnisette ? "checkmark.circle.fill" : "doc.on.doc")
-                                Text(copiedAnisette ? "تم نسخ رابط Anisette الخاص باشتراكك" : "نسخ رابط Anisette المخصص لاشتراكك")
-                            }
+                    if !proManager.deviceUdid.isEmpty {
+                        HStack {
+                            Text("معرّف الآيفون")
+                                .foregroundColor(.secondary)
+                            Spacer()
+                            Text(String(proManager.deviceUdid.prefix(12)) + "…")
+                                .font(.caption.monospaced())
+                                .foregroundColor(.secondary)
                         }
                     }
                 } header: {
-                    Text("إعداد LocalDevVPN والأتمتة")
+                    Text("حالة اشتراك Pro")
                 }
 
                 Section {
+                    TextField("SL-XXXX-XXXX-XXXX", text: $keyInput)
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                        .font(.body.monospaced())
+
                     Button {
-                        launchSelfRenewEngine()
+                        Task {
+                            _ = await proManager.verifySubscription(keyOverride: keyInput)
+                        }
+                    } label: {
+                        HStack {
+                            if proManager.isChecking {
+                                ProgressView().padding(.trailing, 6)
+                            }
+                            Text(proManager.isChecking ? "جاري التحقق..." : "تفعيل / التحقق من الاشتراك")
+                                .bold()
+                        }
+                    }
+                    .disabled(proManager.isChecking || keyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    if !proManager.statusMessage.isEmpty {
+                        Text(proManager.statusMessage)
+                            .font(.caption)
+                            .foregroundColor(proManager.isAuthorized ? .green : .red)
+                    }
+                } header: {
+                    Text("كود الاشتراك (يوم / أسبوع / شهر)")
+                }
+
+                Section {
+                    TextField("Apple ID Email", text: $emailInput)
+                        .keyboardType(.emailAddress)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    SecureField("كلمة مرور Apple ID", text: $passwordInput)
+
+                    Button {
+                        Task {
+                            _ = await proManager.signInAppleId(email: emailInput, password: passwordInput)
+                        }
+                    } label: {
+                        HStack {
+                            if proManager.isSigningInApple {
+                                ProgressView().padding(.trailing, 6)
+                            }
+                            Image(systemName: proManager.isAppleAuthenticated ? "checkmark.circle.fill" : "person.badge.key.fill")
+                            Text(proManager.isSigningInApple ? "جاري تسجيل الدخول..." : (proManager.hasSavedAppleCredentials ? "تحديث وتوثيق Apple ID" : "تسجيل الدخول وحفظ الحساب"))
+                        }
+                    }
+                    .disabled(
+                        proManager.isSigningInApple
+                        || proManager.isRenewing
+                        || !proManager.isAuthorized
+                        || emailInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || passwordInput.isEmpty
+                    )
+
+                    if proManager.hasSavedAppleCredentials {
+                        HStack {
+                            Image(systemName: "lock.shield.fill")
+                                .foregroundColor(.green)
+                            Text("بيانات Apple ID محفوظة بأمان داخل Keychain")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                            Spacer()
+                            Button("حذف", role: .destructive) {
+                                proManager.clearSavedAppleCredentials()
+                                emailInput = ""
+                                passwordInput = ""
+                            }
+                            .font(.caption)
+                        }
+                    }
+                } header: {
+                    Text("حساب Apple ID (يُحفظ مرة واحدة)")
+                }
+
+                Section {
+                    HStack {
+                        Image(systemName: proManager.vpnActive ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .foregroundColor(proManager.vpnActive ? .green : .orange)
+                        Text(proManager.vpnActive ? "LocalDevVPN متصل الآن (10.7.0.x)" : "شغّل LocalDevVPN قبل الضغط على تجديد")
+                            .font(.subheadline)
+                        Spacer()
+                        Button("فحص") {
+                            proManager.refreshEnvironmentState()
+                        }
+                        .font(.caption)
+                    }
+
+                    HStack {
+                        Image(systemName: (proManager.hasRemotePairing || proManager.hasLockdownPairing) ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                            .foregroundColor((proManager.hasRemotePairing || proManager.hasLockdownPairing) ? .green : .red)
+                        Text((proManager.hasRemotePairing || proManager.hasLockdownPairing)
+                             ? (proManager.hasRemotePairing ? "ملف RemotePairing مدمج وجاهز تلقائياً" : "ملف Pairing مدمج وجاهز")
+                             : "أعد التثبيت من SideLink على الكمبيوتر لإدماج ملف التوصيل")
+                            .font(.caption)
+                    }
+
+                    Button {
+                        proManager.openLocalDevVpnOrStore()
+                    } label: {
+                        Label("فتح / تثبيت LocalDevVPN", systemImage: "network.badge.shield.half.filled")
+                    }
+
+                    Button {
+                        Task {
+                            proManager.saveAppleCredentials(email: emailInput, password: passwordInput, verified: proManager.isAppleAuthenticated)
+                            _ = await proManager.runNativeSelfRenew()
+                        }
                     } label: {
                         HStack {
                             Spacer()
-                            if isLaunchingSideStore {
-                                ProgressView()
-                                    .padding(.trailing, 6)
+                            if proManager.isRenewing {
+                                ProgressView().padding(.trailing, 6)
                             } else {
-                                Image(systemName: "arrow.clockwise.circle.fill")
+                                Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
                             }
-                            Text("فتح محرك التجديد الذاتي الآن")
-                                .fontWeight(.bold)
+                            Text(proManager.isRenewing ? "جاري التجديد..." : "تجديد الشهادة والتطبيقات الآن")
+                                .bold()
                             Spacer()
                         }
-                        .foregroundColor(.white)
-                        .padding(.vertical, 6)
                     }
-                    .listRowBackground(proManager.isAuthorized ? Color.blue : Color.gray)
-                    .disabled(isLaunchingSideStore || proManager.isChecking)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(
+                        proManager.isRenewing
+                        || proManager.isSigningInApple
+                        || !proManager.isAuthorized
+                        || emailInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || passwordInput.isEmpty
+                    )
+
+                    if proManager.isRenewing || proManager.renewProgress > 0 {
+                        ProgressView(value: proManager.renewProgress)
+                            .progressViewStyle(.linear)
+                    }
+
+                    if !proManager.renewStatusText.isEmpty {
+                        Text(proManager.renewStatusText)
+                            .font(.caption)
+                            .foregroundColor(proManager.lastRenewSucceeded == false ? .red : (proManager.lastRenewSucceeded == true ? .green : .secondary))
+                    }
+                } header: {
+                    Text("التجديد عبر LocalDevVPN")
+                }
+
+                Section {
+                    Text("للتشغيل التلقائي بضغطة واحدة بدون فتح LocalDevVPN يدوياً كل مرة:\n1) افتح تطبيق الاختصارات (Shortcuts)\n2) أنشئ Automation أو Shortcut بالترتيب:\n• Connect LocalDevVPN\n• تجديد SideLink التلقائي\n• Disconnect LocalDevVPN")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+
+                    Button {
+                        proManager.openAppleShortcuts()
+                    } label: {
+                        Label("فتح تطبيق الاختصارات (Shortcuts)", systemImage: "square.stack.3d.up.fill")
+                    }
+                } header: {
+                    Text("أتمتة التجديد بضغطة واحدة")
                 }
             }
-            .navigationTitle("التجديد الذاتي Pro")
+            .navigationTitle("SideLink Pro")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("إغلاق") {
-                        dismiss()
-                    }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("إغلاق") { dismiss() }
                 }
             }
             .onAppear {
                 keyInput = proManager.subscriptionKey
+                emailInput = proManager.appleEmail
+                passwordInput = proManager.applePassword
+                proManager.refreshEnvironmentState()
                 Task {
                     _ = await proManager.verifySubscription()
                 }
             }
-            .alert("تنبيه الاشتراك", isPresented: $showAlert) {
-                Button("حسناً", role: .cancel) {}
-            } message: {
-                Text(alertMessage)
-            }
-        }
-        .navigationViewStyle(StackNavigationViewStyle())
-    }
+            .sheet(isPresented: $proManager.twoFaPromptPresented) {
+                NavigationView {
+                    Form {
+                        Section {
+                            Text(proManager.twoFaPromptHint)
+                                .font(.subheadline)
+                            TextField("123456", text: $proManager.twoFaCodeInput)
+                                .keyboardType(.numberPad)
+                                .font(.title2.monospaced())
+                        } header: {
+                            Text("تحقق Apple ذو الخطوتين (2FA)")
+                        }
 
-    private func launchSelfRenewEngine() {
-        isLaunchingSideStore = true
-        Task {
-            let res = await proManager.verifySubscription(keyOverride: keyInput)
-            await MainActor.run {
-                isLaunchingSideStore = false
-                if res.authorized {
-                    dismiss()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                        LCUtils.launchAuthorizedSideStore(delegate: nil)
+                        Section {
+                            Button("تأكيد الرمز") {
+                                proManager.submitTwoFactorCode()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(proManager.twoFaCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                            Button("إلغاء", role: .cancel) {
+                                proManager.cancelTwoFactorPrompt()
+                            }
+                        }
                     }
-                } else {
-                    alertMessage = res.message
-                    showAlert = true
+                    .navigationTitle("رمز التحقق")
+                    .navigationBarTitleDisplayMode(.inline)
                 }
             }
         }
     }
 }
-

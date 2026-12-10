@@ -517,26 +517,10 @@ extension LCUtils {
     }
     
     static func launchAuthorizedSideStore(delegate: LCAppModelDelegate? = nil, urlStr: String? = nil) {
-        SLProManager.shared.installBundledPairingIfNeeded()
-        let sideStoreApp = LCAppModel(appInfo: BuiltInSideStoreAppInfo.shared, delegate: delegate)
-
-        Task {
-            try await sideStoreApp.runApp(bundleIdOverride: "builtinSideStore", urlStr: urlStr)
-        }
+        NotificationCenter.default.post(name: NSNotification.Name("SLOpenProRenewalSheet"), object: urlStr)
     }
 
     static func openSideStore(delegate: LCAppModelDelegate? = nil, urlStr: String? = nil) {
-        Task {
-            let result = await SLProManager.shared.verifySubscription()
-            if result.authorized {
-                await MainActor.run {
-                    launchAuthorizedSideStore(delegate: delegate, urlStr: urlStr)
-                }
-            } else {
-                await MainActor.run {
-                    NotificationCenter.default.post(name: NSNotification.Name("SLOpenProRenewalSheet"), object: result.message)
-                }
-            }
-        }
+        NotificationCenter.default.post(name: NSNotification.Name("SLOpenProRenewalSheet"), object: urlStr)
     }
 }

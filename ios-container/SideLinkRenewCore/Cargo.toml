@@ -1,0 +1,35 @@
+[package]
+name = "sl_renew"
+version = "1.0.0"
+edition = "2024"
+description = "Native SideLink on-device Apple ID auth, 7-day signing, and LocalDevVPN installation engine"
+
+[lib]
+name = "sl_renew"
+crate-type = ["staticlib"]
+
+[dependencies]
+isideload = { version = "0.5.2", default-features = false, features = ["install", "fs-storage", "tokio-mt"] }
+idevice = { version = "0.1.68", default-features = false, features = [
+  "afc",
+  "core_device_proxy",
+  "installation_proxy",
+  "pair",
+  "remote_pairing",
+  "ring",
+  "rsd",
+  "tcp",
+  "tunnel_tcp_stack",
+] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "http2"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+plist = "1.8"
+rootcause = "0.12"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+

@@ -282,21 +282,12 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                     }
                 }
                 ToolbarItem(placement: .topBarLeading) {
-                    if(UserDefaults.sideStoreExist()) {
-                        Button {
-                            proRenewalSheetPresent = true
-                        } label: {
-                            IconImageView(icon: BuiltInSideStoreAppInfo.shared.iconIsDarkIcon(darkModeIcon))
-                                .frame(width: UIFont.preferredFont(forTextStyle: .body).lineHeight, height: UIFont.preferredFont(forTextStyle: .body).lineHeight)
-
-                        }
-                    } else {
-                        Button("Help", systemImage: "questionmark") {
-                            helpPresent = true
-                        }
+                    Button {
+                        proRenewalSheetPresent = true
+                    } label: {
+                        Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                            .foregroundColor(.orange)
                     }
-                    
-
                 }
                 
                 ToolbarItem(placement: .topBarTrailing) {
@@ -1423,7 +1414,7 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
             return
         }
         
-        if url.host == "self-renew" && UserDefaults.sideStoreExist() {
+        if url.host == "self-renew" || url.host == "pro-renew" {
             proRenewalSheetPresent = true
             return
         }
@@ -1698,13 +1689,11 @@ private struct SLContainerDoctorSheet: View {
                     Text("sl.doctor.fixCertTip".loc)
                 }
 
-                if UserDefaults.sideStoreExist() {
-                    Section {
-                        Button {
-                            onOpenProRenewal()
-                        } label: {
-                            Label("التجديد الذاتي Pro + LocalDevVPN", systemImage: "crown.fill")
-                        }
+                Section {
+                    Button {
+                        onOpenProRenewal()
+                    } label: {
+                        Label("التجديد الذاتي Pro + LocalDevVPN", systemImage: "crown.fill")
                     }
                 }
 

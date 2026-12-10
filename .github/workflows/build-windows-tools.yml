@@ -1,0 +1,47 @@
+name: Build SideLink Windows Tools (sidelink-pair.exe)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'tools/sidelink-pair/**'
+      - '.github/workflows/build-windows-tools.yml'
+
+jobs:
+  build-sidelink-pair:
+    name: Build sidelink-pair.exe (Windows x64)
+    runs-on: windows-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build sidelink-pair.exe
+        working-directory: tools/sidelink-pair
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sidelink-pair-win-x64
+          path: tools/sidelink-pair/target/x86_64-pc-windows-msvc/release/sidelink-pair.exe
+          retention-days: 30
+
+      - name: Publish Release v1.0.0-tools
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $exe = "tools/sidelink-pair/target/x86_64-pc-windows-msvc/release/sidelink-pair.exe"
+          if (-not (Test-Path $exe)) {
+            $exe = "tools/sidelink-pair/target/release/sidelink-pair.exe"
+          }
+          gh release create v1.0.0-tools $exe `
+            --title "SideLink Desktop Native Tools (sidelink-pair.exe)" `
+            --notes "Generates USB Lockdown & iOS 17+/18+ Remote Pairing (RPPairing) records for on-device self-renewal." `
+            || gh release upload v1.0.0-tools $exe --clobber || true
