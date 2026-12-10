@@ -38,6 +38,13 @@ struct SendPtr(*mut c_void);
 unsafe impl Send for SendPtr {}
 unsafe impl Sync for SendPtr {}
 
+impl SendPtr {
+    #[inline]
+    fn as_ptr(self) -> *mut c_void {
+        self.0
+    }
+}
+
 static CRYPTO_INIT: OnceLock<()> = OnceLock::new();
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
@@ -82,7 +89,7 @@ unsafe fn write_out(out: *mut *mut c_char, msg: String) {
 fn emit_progress(cb: SlProgressCb, ptr: SendPtr, pct: i32, msg: &str) {
     if let Some(f) = cb {
         let c = cstr(msg.to_string());
-        f(ptr.0, pct, c);
+        f(ptr.as_ptr(), pct, c);
         unsafe { sl_string_free(c) };
     }
 }
@@ -184,7 +191,12 @@ async fn login_apple_account(
             .unwrap_or_else(|_| "{}".to_string());
             let c_prompt = cstr(prompt_str);
             let mut buf = vec![0i8; 64];
-            let accepted = cb_fn(ctx_ptr.0, c_prompt, buf.as_mut_ptr() as *mut c_char, buf.len());
+            let accepted = cb_fn(
+                ctx_ptr.as_ptr(),
+                c_prompt,
+                buf.as_mut_ptr() as *mut c_char,
+                buf.len(),
+            );
             unsafe { sl_string_free(c_prompt) };
             if accepted != 1 {
                 return Ok::<TwoFactorCallbackResponse, rootcause::Report>(
