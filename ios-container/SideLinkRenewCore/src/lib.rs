@@ -1,7 +1,8 @@
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use idevice::core_device_proxy::CoreDeviceProxy;
@@ -15,7 +16,7 @@ use idevice::tcp::adapter::Adapter;
 use idevice::IdeviceService;
 use isideload::anisette::remote_v3::RemoteV3AnisetteProvider;
 use isideload::auth::apple_account::{
-    AppleAccount, TwoFactorCallbackParams, TwoFactorCallbackResponse,
+    AppleAccount, TrustedNumber, TwoFactorCallbackParams, TwoFactorCallbackResponse,
 };
 use isideload::dev::developer_session::DeveloperSession;
 use isideload::dev::devices::DevicesApi;
@@ -111,6 +112,8 @@ struct TwoFaPromptPayload {
     sms: bool,
     unknown: bool,
     last_error: Option<String>,
+    selected_number_id: Option<u32>,
+    numbers: Vec<TrustedNumber>,
 }
 
 const BUILTIN_ANISETTE_V3_SERVERS: &[&str] = &[
@@ -228,10 +231,21 @@ async fn login_apple_account(
             }
         };
 
+        let auto_sms_retried = Arc::new(AtomicBool::new(false));
         let twofa_handler = move |params: TwoFactorCallbackParams| {
             let cb = twofa_cb;
             let ctx_ptr = ctx;
+            let retried_flag = auto_sms_retried.clone();
             async move {
+                if params.unknown
+                    && params.numbers.len() == 1
+                    && !retried_flag.swap(true, Ordering::SeqCst)
+                {
+                    return Ok::<TwoFactorCallbackResponse, rootcause::Report>(
+                        TwoFactorCallbackResponse::SendSms(params.numbers[0].id),
+                    );
+                }
+
                 let Some(cb_fn) = cb else {
                     return Ok::<TwoFactorCallbackResponse, rootcause::Report>(
                         TwoFactorCallbackResponse::Abort,
@@ -241,6 +255,8 @@ async fn login_apple_account(
                     sms: params.sms,
                     unknown: params.unknown,
                     last_error: params.last_error,
+                    selected_number_id: params.selected_number_id,
+                    numbers: params.numbers,
                 })
                 .unwrap_or_else(|_| "{}".to_string());
                 let c_prompt = cstr(prompt_str);
@@ -257,14 +273,24 @@ async fn login_apple_account(
                         TwoFactorCallbackResponse::Abort,
                     );
                 }
-                let code = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }
+                let raw = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }
                     .to_string_lossy()
                     .trim()
                     .to_string();
-                if code.is_empty() {
+                if raw.is_empty() {
                     Ok(TwoFactorCallbackResponse::Abort)
+                } else if raw.eq_ignore_ascii_case("d") || raw.eq_ignore_ascii_case("devices") {
+                    Ok(TwoFactorCallbackResponse::SendToDevices)
+                } else if raw.eq_ignore_ascii_case("r") || raw.eq_ignore_ascii_case("resend") {
+                    Ok(TwoFactorCallbackResponse::ResendCode)
+                } else if let Some(rest) = raw.strip_prefix('p').or_else(|| raw.strip_prefix('P')) {
+                    if let Ok(num_id) = rest.trim().parse::<u32>() {
+                        Ok(TwoFactorCallbackResponse::SendSms(num_id))
+                    } else {
+                        Ok(TwoFactorCallbackResponse::SubmitCode(raw))
+                    }
                 } else {
-                    Ok(TwoFactorCallbackResponse::SubmitCode(code))
+                    Ok(TwoFactorCallbackResponse::SubmitCode(raw))
                 }
             }
         };

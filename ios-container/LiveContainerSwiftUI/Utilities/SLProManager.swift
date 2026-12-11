@@ -86,6 +86,9 @@ final class SLProManager: ObservableObject {
     @Published var twoFaPromptPresented: Bool = false
     @Published var twoFaPromptHint: String = "أدخل رمز التحقق المكوّن من 6 أرقام المرسل لأجهزتك."
     @Published var twoFaCodeInput: String = ""
+    @Published var twoFaIsSms: Bool = false
+    @Published var twoFaIsUnknown: Bool = false
+    @Published var twoFaTrustedNumbers: [(id: UInt32, label: String)] = []
 
     private let twoFaLock = NSLock()
     private var twoFaSemaphore: DispatchSemaphore?
@@ -339,13 +342,35 @@ final class SLProManager: ObservableObject {
     // MARK: - 2FA Semaphore Bridge
 
     func requestTwoFactorCodeBlocking(promptJson: String) -> String? {
-        var hint = "أدخل رمز التحقق المكوّن من 6 أرقام من Apple."
+        var hint = "أدخل رمز التحقق المكوّن من 6 أرقام المرسل إلى أجهزة Apple الخاصة بك."
+        var isSms = false
+        var isUnknown = false
+        var parsedNumbers: [(id: UInt32, label: String)] = []
+
         if let data = promptJson.data(using: .utf8),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            isSms = (obj["sms"] as? Bool) ?? false
+            isUnknown = (obj["unknown"] as? Bool) ?? false
+            let selectedId = (obj["selected_number_id"] as? NSNumber)?.uint32Value
+
+            if let arr = obj["numbers"] as? [[String: Any]] {
+                for item in arr {
+                    if let numId = (item["id"] as? NSNumber)?.uint32Value {
+                        let dial = (item["numberWithDialCode"] as? String) ?? "رقم #\(numId)"
+                        parsedNumbers.append((id: numId, label: dial))
+                    }
+                }
+            }
+
             if let lastErr = obj["last_error"] as? String, !lastErr.isEmpty {
-                hint = "الرمز غير صحيح (\(lastErr)). أعد إدخال رمز التحقق:"
-            } else if (obj["sms"] as? Bool) == true {
-                hint = "أدخل رمز التحقق المرسل عبر رسالة SMS إلى رقمك الموثوق:"
+                hint = isUnknown
+                    ? "اختر طريقة إرسال رمز التحقق المناسبة لحسابك:"
+                    : "الرمز غير صحيح (\(lastErr)). أعد الإدخال أو اطلب رمزاً جديداً:"
+            } else if isUnknown {
+                hint = "اختر طريقة التحقق لحساب Apple ID (أجهزتك أو رسالة SMS):"
+            } else if isSms {
+                let targetPhone = parsedNumbers.first(where: { $0.id == selectedId })?.label ?? "رقمك الموثوق"
+                hint = "أدخل رمز التحقق SMS المكوّن من 6 أرقام المرسل إلى (\(targetPhone)):"
             }
         }
 
@@ -357,7 +382,11 @@ final class SLProManager: ObservableObject {
 
         Task { @MainActor in
             self.twoFaPromptHint = hint
+            self.twoFaIsSms = isSms
+            self.twoFaIsUnknown = isUnknown
+            self.twoFaTrustedNumbers = parsedNumbers
             self.twoFaCodeInput = ""
+            try? await Task.sleep(nanoseconds: 350_000_000)
             self.twoFaPromptPresented = true
         }
 
@@ -376,14 +405,19 @@ final class SLProManager: ObservableObject {
     }
 
     @MainActor
-    func submitTwoFactorCode() {
-        let clean = twoFaCodeInput.trimmingCharacters(in: .whitespacesAndNewlines)
+    func submitTwoFactorAction(_ value: String) {
+        let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
         twoFaLock.lock()
         pendingTwoFaCode = clean.isEmpty ? nil : clean
         let sem = twoFaSemaphore
         twoFaLock.unlock()
         twoFaPromptPresented = false
         sem?.signal()
+    }
+
+    @MainActor
+    func submitTwoFactorCode() {
+        submitTwoFactorAction(twoFaCodeInput)
     }
 
     @MainActor
@@ -946,20 +980,48 @@ struct SLProRenewalSheet: View {
                         Section {
                             Text(proManager.twoFaPromptHint)
                                 .font(.subheadline)
-                            TextField("123456", text: $proManager.twoFaCodeInput)
-                                .keyboardType(.numberPad)
-                                .font(.title2.monospaced())
+                            if !proManager.twoFaIsUnknown {
+                                TextField("123456", text: $proManager.twoFaCodeInput)
+                                    .keyboardType(.numberPad)
+                                    .font(.title2.monospaced())
+                            }
                         } header: {
                             Text("تحقق Apple ذو الخطوتين (2FA)")
                         }
 
-                        Section {
-                            Button("تأكيد الرمز") {
-                                proManager.submitTwoFactorCode()
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(proManager.twoFaCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        if !proManager.twoFaIsUnknown {
+                            Section {
+                                Button("تأكيد الرمز") {
+                                    proManager.submitTwoFactorCode()
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(proManager.twoFaCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
+                                Button("إعادة إرسال الرمز") {
+                                    proManager.submitTwoFactorAction("r")
+                                }
+                            }
+                        }
+
+                        Section {
+                            Button {
+                                proManager.submitTwoFactorAction("d")
+                            } label: {
+                                Label("إرسال الرمز إلى أجهزتي الموثوقة (Apple Devices)", systemImage: "iphone.and.arrow.forward")
+                            }
+
+                            ForEach(proManager.twoFaTrustedNumbers, id: \.id) { item in
+                                Button {
+                                    proManager.submitTwoFactorAction("p\(item.id)")
+                                } label: {
+                                    Label("إرسال رسالة SMS إلى \(item.label)", systemImage: "message.fill")
+                                }
+                            }
+                        } header: {
+                            Text("طرق استلام الرمز المتاحة")
+                        }
+
+                        Section {
                             Button("إلغاء", role: .cancel) {
                                 proManager.cancelTwoFactorPrompt()
                             }
