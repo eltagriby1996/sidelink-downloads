@@ -258,8 +258,8 @@ impl AppleAccount {
                                             .await
                                             .context("Failed to verify 2FA code")?;
                                     } else {
-                                        return Err(dev_err)
-                                            .context("Failed to verify trusted device 2FA");
+                                        Err(dev_err)
+                                            .context("Failed to verify trusted device 2FA")?;
                                     }
                                 }
                             }
@@ -302,7 +302,7 @@ impl AppleAccount {
                                     if let Ok(next) = self.verify_trusted_device_2fa(code).await {
                                         self.login_state = next;
                                     } else {
-                                        return Err(sms_err).context("Failed to verify SMS 2FA");
+                                        Err(sms_err).context("Failed to verify SMS 2FA")?;
                                     }
                                 }
                             }
@@ -362,8 +362,8 @@ impl AppleAccount {
                                     match self.verify_sms_2fa(code, num_id).await {
                                         Ok(next) => self.login_state = next,
                                         Err(_) => {
-                                            return Err(dev_err)
-                                                .context("Failed to verify 2FA code");
+                                            Err(dev_err)
+                                                .context("Failed to verify 2FA code")?;
                                         }
                                     }
                                 }
