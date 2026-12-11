@@ -706,6 +706,97 @@ final class SLProManager: ObservableObject {
         return (ok, result.1)
     }
 
+    func runFastCertRefresh() async -> (success: Bool, message: String) {
+        let email = appleEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        let password = applePassword
+        guard !email.isEmpty, !password.isEmpty else {
+            let msg = "احفظ حساب Apple ID وكلمة المرور أولاً قبل تحديث الشهادة."
+            await MainActor.run {
+                renewStatusText = msg
+                lastRenewSucceeded = false
+            }
+            return (false, msg)
+        }
+
+        let sub = await verifySubscription()
+        guard sub.authorized else {
+            await MainActor.run {
+                renewStatusText = sub.message
+                lastRenewSucceeded = false
+            }
+            return (false, sub.message)
+        }
+
+        await MainActor.run {
+            isRenewing = true
+            renewProgress = 0.08
+            renewStatusText = "جاري جلب وتحديث شهادة الـ 7 أيام..."
+            lastRenewSucceeded = nil
+        }
+
+        let keyCopy = subscriptionKey
+        let udidCopy = resolveDeviceUdid()
+        let baseUrlCopy = apiBaseUrl
+        let storagePathCopy = renewStorageDirectory.path
+        let bridge = SLRenewCallbackBridge(manager: self)
+
+        let result: (Int32, String) = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let ctxPtr = Unmanaged.passRetained(bridge).toOpaque()
+                defer { Unmanaged<SLRenewCallbackBridge>.fromOpaque(ctxPtr).release() }
+
+                var outMsgPtr: UnsafeMutablePointer<CChar>? = nil
+                let rc = email.withCString { emailC in
+                    password.withCString { passC in
+                        keyCopy.withCString { keyC in
+                            udidCopy.withCString { udidC in
+                                baseUrlCopy.withCString { urlC in
+                                    storagePathCopy.withCString { storC in
+                                        sl_refresh_cert_only(
+                                            emailC,
+                                            passC,
+                                            keyC,
+                                            udidC,
+                                            urlC,
+                                            storC,
+                                            slTwoFaCallback,
+                                            slProgressCallback,
+                                            ctxPtr,
+                                            &outMsgPtr
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let msg: String
+                if let outMsgPtr {
+                    msg = String(cString: outMsgPtr)
+                    sl_string_free(outMsgPtr)
+                } else {
+                    msg = rc == 0 ? "تم تجديد شهادة الـ 7 أيام وتفعيلها فوراً!" : "تعذر تحديث الشهادة."
+                }
+                continuation.resume(returning: (rc, msg))
+            }
+        }
+
+        let ok = (result.0 == 0)
+        await MainActor.run {
+            isRenewing = false
+            renewProgress = ok ? 1.0 : renewProgress
+            renewStatusText = result.1
+            lastRenewSucceeded = ok
+            if ok {
+                saveAppleCredentials(email: email, password: password, verified: true)
+                AppDelegate.syncUsbInjectedCertificateIfPresent()
+            }
+            refreshEnvironmentState()
+        }
+        return (ok, result.1)
+    }
+
     func openLocalDevVpnOrStore() {
         let schemeCandidates = [
             URL(string: "localdevvpn://"),
@@ -914,6 +1005,34 @@ struct SLProRenewalSheet: View {
                     Button {
                         Task {
                             proManager.saveAppleCredentials(email: emailInput, password: passwordInput, verified: proManager.isAppleAuthenticated)
+                            _ = await proManager.runFastCertRefresh()
+                        }
+                    } label: {
+                        HStack {
+                            Spacer()
+                            if proManager.isRenewing {
+                                ProgressView().padding(.trailing, 6)
+                            } else {
+                                Image(systemName: "bolt.shield.fill")
+                            }
+                            Text(proManager.isRenewing ? "جاري التحديث..." : "تحديث الشهادة فقط (ثانيتين - بدون VPN)")
+                                .bold()
+                            Spacer()
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.green)
+                    .disabled(
+                        proManager.isRenewing
+                        || proManager.isSigningInApple
+                        || !proManager.isAuthorized
+                        || emailInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || passwordInput.isEmpty
+                    )
+
+                    Button {
+                        Task {
+                            proManager.saveAppleCredentials(email: emailInput, password: passwordInput, verified: proManager.isAppleAuthenticated)
                             _ = await proManager.runNativeSelfRenew()
                         }
                     } label: {
@@ -924,7 +1043,7 @@ struct SLProRenewalSheet: View {
                             } else {
                                 Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
                             }
-                            Text(proManager.isRenewing ? "جاري التجديد..." : "تجديد الشهادة والتطبيقات الآن")
+                            Text(proManager.isRenewing ? "جاري التجديد..." : "تجديد تطبيق SideLink نفسه لـ 7 أيام (عبر LocalDevVPN)")
                                 .bold()
                             Spacer()
                         }

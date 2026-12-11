@@ -125,8 +125,14 @@ import UserNotifications
             let passURL = dir.appendingPathComponent("pass.txt")
             let rawPass = (try? String(contentsOf: passURL, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
             let password = (rawPass?.isEmpty == false) ? rawPass! : "sidelink"
+            let fileDate = (try? p12URL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date()
+            let savedDate = (LCUtils.appGroupUserDefault.object(forKey: "LCCertificateUpdateDate") as? Date) ?? .distantPast
 
             if existing == certData && LCSharedUtils.certificatePassword() == password {
+                if fileDate > savedDate {
+                    LCUtils.appGroupUserDefault.set(fileDate, forKey: "LCCertificateUpdateDate")
+                    Self.scheduleCertExpiryReminder(from: fileDate)
+                }
                 return
             }
 

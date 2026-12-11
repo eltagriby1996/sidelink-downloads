@@ -26,6 +26,19 @@ int32_t sl_apple_login(
     char **out_message
 );
 
+int32_t sl_refresh_cert_only(
+    const char *apple_id,
+    const char *password,
+    const char *pro_key,
+    const char *device_udid,
+    const char *api_base_url,
+    const char *storage_dir,
+    sl_twofa_cb_t twofa_cb,
+    sl_progress_cb_t progress_cb,
+    void *ctx,
+    char **out_message
+);
+
 int32_t sl_self_renew_install(
     const char *apple_id,
     const char *password,

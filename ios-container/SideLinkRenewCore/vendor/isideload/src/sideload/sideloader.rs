@@ -113,51 +113,60 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
 
         let main_bundle_id = app.main_bundle_id()?;
         let main_app_name = app.main_app_name()?;
-        let main_app_id_str = if self.preserve_bundle_id {
-            let existing = self
-                .dev_session
-                .list_app_ids(&team, None)
-                .await
-                .ok()
-                .is_some_and(|r| r.app_ids.iter().any(|a| a.identifier == main_bundle_id));
-            if existing
-                || self
-                    .dev_session
-                    .add_app_id(&team, &main_app_name, &main_bundle_id, None)
-                    .await
-                    .is_ok()
-            {
-                main_bundle_id.clone()
-            } else {
-                format!("{}.{}", main_bundle_id, team.team_id)
-            }
-        } else {
-            format!("{}.{}", main_bundle_id, team.team_id)
-        };
-        if main_app_id_str != main_bundle_id {
-            app.update_bundle_id(&main_bundle_id, &main_app_id_str)?;
-        }
-
         let extensions_behavior = self
             .extensions_behavior
             .behavior(app.bundle.app_extensions())
             .await?;
-        let mut app_ids = app
-            .register_app_ids(&extensions_behavior, &mut self.dev_session, &team)
-            .await?;
-        let main_app_id = match app_ids
-            .iter()
-            .find(|app_id| app_id.identifier == main_app_id_str)
-        {
-            Some(id) => id,
-            None => {
+
+        let (main_app_id, main_app_id_str, mut app_ids, is_wildcard_app_id) = if self.preserve_bundle_id {
+            let list_resp = self.dev_session.list_app_ids(&team, None).await?;
+            let exact_app_id = list_resp
+                .app_ids
+                .iter()
+                .find(|a| a.identifier == main_bundle_id)
+                .cloned();
+            let chosen_app_id = if let Some(found) = exact_app_id {
+                found
+            } else if let Ok(created) = self
+                .dev_session
+                .add_app_id(&team, &main_app_name, &main_bundle_id, None)
+                .await
+            {
+                created
+            } else if let Some(wildcard) = list_resp
+                .app_ids
+                .iter()
+                .find(|a| a.identifier == "*")
+                .cloned()
+            {
+                wildcard
+            } else {
                 bail!(
-                    "Main app ID {} not found in registered app IDs",
-                    main_app_id_str
+                    "تعذر مطابقة Bundle ID ({}) على حساب Apple ID هذا. أعد تثبيت SideLink مرة واحدة من الكمبيوتر بهذا الحساب.",
+                    main_bundle_id
                 );
-            }
-        }
-        .clone();
+            };
+            let is_wc = chosen_app_id.identifier == "*";
+            let resolved_ids = if matches!(extensions_behavior, ExtensionsBehavior::RegisterAll) && !is_wc {
+                app.register_app_ids(&extensions_behavior, &mut self.dev_session, &team)
+                    .await?
+            } else {
+                vec![chosen_app_id.clone()]
+            };
+            (chosen_app_id, main_bundle_id.clone(), resolved_ids, is_wc)
+        } else {
+            let next_id = format!("{}.{}", main_bundle_id, team.team_id);
+            app.update_bundle_id(&main_bundle_id, &next_id)?;
+            let registered = app
+                .register_app_ids(&extensions_behavior, &mut self.dev_session, &team)
+                .await?;
+            let found = registered
+                .iter()
+                .find(|app_id| app_id.identifier == next_id)
+                .cloned()
+                .ok_or_else(|| report!("Main app ID {} not found in registered app IDs", next_id))?;
+            (found, next_id, registered, false)
+        };
 
         let group_identifier = format!(
             "group.{}",
@@ -168,24 +177,26 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
             }
         );
 
-        let app_group = self
-            .dev_session
-            .ensure_app_group(&team, &main_app_name, &group_identifier, None)
-            .await?;
-
-        for app_id in app_ids.iter_mut() {
-            app_id
-                .ensure_group_feature(&mut self.dev_session, &team)
+        if !is_wildcard_app_id {
+            let app_group = self
+                .dev_session
+                .ensure_app_group(&team, &main_app_name, &group_identifier, None)
                 .await?;
 
-            self.dev_session
-                .assign_app_group(&team, &app_group, app_id, None)
-                .await?;
-
-            if increased_memory_limit {
-                self.dev_session
-                    .add_increased_memory_limit(&team, app_id)
+            for app_id in app_ids.iter_mut() {
+                app_id
+                    .ensure_group_feature(&mut self.dev_session, &team)
                     .await?;
+
+                self.dev_session
+                    .assign_app_group(&team, &app_group, app_id, None)
+                    .await?;
+
+                if increased_memory_limit {
+                    self.dev_session
+                        .add_increased_memory_limit(&team, app_id)
+                        .await?;
+                }
             }
         }
 
@@ -408,5 +419,28 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
 
     pub fn get_email(&self) -> &str {
         &self.apple_email
+    }
+
+    /// Retrieve or mint the 7-day development certificate and export it as PKCS#12 bytes without touching app bundles.
+    pub async fn refresh_certificate_p12(
+        &mut self,
+        team: &DeveloperTeam,
+        password: &str,
+    ) -> Result<Vec<u8>, Report> {
+        let cert_identity = CertificateIdentity::retrieve(
+            &self.machine_name,
+            &self.apple_email,
+            &mut self.dev_session,
+            team,
+            self.storage.as_ref(),
+            &self.max_certs_behavior,
+        )
+        .await
+        .context("Failed to retrieve certificate identity")?;
+
+        cert_identity
+            .as_p12(password)
+            .await
+            .context("Failed to export certificate identity as PKCS#12")
     }
 }

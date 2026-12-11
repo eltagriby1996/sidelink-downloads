@@ -362,6 +362,107 @@ pub unsafe extern "C" fn sl_apple_login(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_refresh_cert_only(
+    apple_id: *const c_char,
+    password: *const c_char,
+    pro_key: *const c_char,
+    device_udid: *const c_char,
+    api_base_url: *const c_char,
+    storage_dir: *const c_char,
+    twofa_cb: SlTwoFaCb,
+    progress_cb: SlProgressCb,
+    ctx: *mut c_void,
+    out_message: *mut *mut c_char,
+) -> i32 {
+    let apple_id = unsafe { read_cstr(apple_id) };
+    let password = unsafe { read_cstr(password) };
+    let pro_key = unsafe { read_cstr(pro_key) };
+    let device_udid = unsafe { read_cstr(device_udid) };
+    let api_base = unsafe { read_cstr(api_base_url) };
+    let storage = PathBuf::from(unsafe { read_cstr(storage_dir) });
+    let send_ctx = SendPtr(ctx);
+
+    let rt = match ensure_runtime() {
+        Ok(r) => r,
+        Err(e) => {
+            unsafe { write_out(out_message, e) };
+            return 1;
+        }
+    };
+
+    let res = rt.block_on(async move {
+        emit_progress(progress_cb, send_ctx, 10, "التحقق من اشتراك SideLink Pro...");
+        let anisette_servers = verify_pro_subscription(&api_base, &pro_key, &device_udid).await?;
+
+        emit_progress(progress_cb, send_ctx, 30, "الاتصال بحساب Apple ID...");
+        let mut account = login_apple_account(
+            &apple_id,
+            &password,
+            &storage,
+            &anisette_servers,
+            twofa_cb,
+            send_ctx,
+        )
+        .await?;
+
+        let dev_session = DeveloperSession::from_account(&mut account)
+            .await
+            .map_err(|e| format!("فشل إنشاء جلسة المطور مع أبل: {e}"))?;
+
+        let sl_storage = storage.join("sideloader");
+        let _ = std::fs::create_dir_all(&sl_storage);
+
+        let mut sideloader = SideloaderBuilder::<MaxCertsCallbackBox, ExtensionsBehaviorCallbackBox>::new(
+            dev_session,
+            apple_id.clone(),
+        )
+        .team_selection(TeamSelection::First)
+        .max_certs_behavior(MaxCertsBehavior::Revoke)
+        .storage(Box::new(FsStorage::new(sl_storage)))
+        .machine_name("SideLink".to_string())
+        .build();
+
+        emit_progress(progress_cb, send_ctx, 60, "جلب وتحديث شهادة الـ 7 أيام...");
+        let team = sideloader
+            .get_team()
+            .await
+            .map_err(|e| format!("تعذر جلب فريق المطور: {e}"))?;
+
+        let p12_bytes = sideloader
+            .refresh_certificate_p12(&team, "sidelink")
+            .await
+            .map_err(|e| format!("فشل جلب شهادة التوقيع: {e}"))?;
+
+        emit_progress(progress_cb, send_ctx, 90, "تفعيل الشهادة داخل SideLink...");
+        if let Some(docs_dir) = storage.parent() {
+            std::fs::write(docs_dir.join("cert.p12"), &p12_bytes)
+                .map_err(|e| format!("فشل حفظ الشهادة: {e}"))?;
+            std::fs::write(docs_dir.join("pass.txt"), b"sidelink")
+                .map_err(|e| format!("فشل حفظ كلمة مرور الشهادة: {e}"))?;
+        }
+
+        emit_progress(progress_cb, send_ctx, 100, "تم تحديث شهادة الـ 7 أيام بنجاح!");
+        Ok::<(), String>(())
+    });
+
+    match res {
+        Ok(()) => {
+            unsafe {
+                write_out(
+                    out_message,
+                    "تم تجديد شهادة الـ 7 أيام وتفعيلها فوراً!".to_string(),
+                )
+            };
+            0
+        }
+        Err(e) => {
+            unsafe { write_out(out_message, e) };
+            1
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sl_self_renew_install(
     apple_id: *const c_char,
     password: *const c_char,
@@ -550,34 +651,38 @@ async fn install_via_localdevvpn(
     progress_cb: SlProgressCb,
     send_ctx: SendPtr,
 ) -> Result<(), String> {
-    let mut last_rp_err: Option<String> = None;
+    let mut last_ld_err: Option<String> = None;
+
+    // Try fast direct Lockdown install over 10.7.0.1 first (matches SideStore speed)
+    if let Some(path) = ld_path.filter(|p| p.exists()) {
+        match install_via_lockdown(target_ip, path, signed_app_path, progress_cb, send_ctx).await {
+            Ok(()) => return Ok(()),
+            Err(e) => last_ld_err = Some(e),
+        }
+    }
 
     if let Some(path) = rp_path.filter(|p| p.exists()) {
         match install_via_remote_pairing(target_ip, path, signed_app_path, progress_cb, send_ctx).await {
             Ok(()) => return Ok(()),
-            Err(e) => last_rp_err = Some(e),
-        }
-    }
-
-    if let Some(path) = ld_path.filter(|p| p.exists()) {
-        match install_via_lockdown(target_ip, path, signed_app_path, progress_cb, send_ctx).await {
-            Ok(()) => return Ok(()),
-            Err(ld_err) => {
-                return Err(match last_rp_err {
-                    Some(rp_e) => format!(
-                        "تعذر الاتصال عبر LocalDevVPN (تأكد من تشغيل LocalDevVPN وتفعيل نمط المطور). تفاصيل: {rp_e} | {ld_err}"
+            Err(rp_err) => {
+                return Err(match last_ld_err {
+                    Some(ld_e) => format!(
+                        "تعذر الاتصال عبر LocalDevVPN (تأكد من تشغيل LocalDevVPN وتفعيل نمط المطور). تفاصيل: {ld_e} | {rp_err}"
                     ),
                     None => format!(
-                        "تعذر الاتصال عبر LocalDevVPN (تأكد من تشغيل LocalDevVPN وتفعيل نمط المطور). تفاصيل: {ld_err}"
+                        "تعذر الاتصال عبر LocalDevVPN (تأكد من تشغيل LocalDevVPN وتفعيل نمط المطور). تفاصيل: {rp_err}"
                     ),
                 });
             }
         }
     }
 
-    Err(last_rp_err.unwrap_or_else(|| {
-        "لم يتم العثور على ملف الاقتران داخل التطبيق. أعد التثبيت مرة واحدة من برنامج الويندوز.".to_string()
-    }))
+    Err(match last_ld_err {
+        Some(ld_e) => format!(
+            "تعذر الاتصال عبر LocalDevVPN (تأكد من تشغيل LocalDevVPN وتفعيل نمط المطور). تفاصيل: {ld_e}"
+        ),
+        None => "لم يتم العثور على ملف الاقتران داخل التطبيق. أعد التثبيت مرة واحدة من برنامج الويندوز.".to_string(),
+    })
 }
 
 async fn install_via_remote_pairing(
@@ -684,37 +789,8 @@ async fn install_via_lockdown(
         label: "SideLink".to_string(),
     };
 
-    let mut rsd_err_note: Option<String> = None;
-    if let Ok(proxy) = CoreDeviceProxy::connect(&provider).await {
-        let rsd_port = proxy.tunnel_info().server_rsd_port;
-        if let Ok(adapter) = proxy.create_software_tunnel() {
-            let mut handle = adapter.to_async_handle();
-            if let Ok(rsd_stream) = handle.connect(rsd_port).await {
-                if let Ok(mut rsd) = RsdHandshake::new(rsd_stream).await {
-                    emit_progress(progress_cb, send_ctx, 72, "جاري التثبيت عبر CoreDevice...");
-                    match install_app_rsd(&mut handle, &mut rsd, signed_app_path, |pct| {
-                        let mapped = 72 + ((pct as f64 * 0.27) as i32);
-                        emit_progress(
-                            progress_cb,
-                            send_ctx,
-                            mapped.clamp(72, 99),
-                            &format!("جاري التثبيت على الآيفون ({pct}%)..."),
-                        );
-                    })
-                    .await
-                    {
-                        Ok(()) => return Ok(()),
-                        Err(e) => {
-                            rsd_err_note = Some(format!("CoreDevice RSD: {e}"));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    emit_progress(progress_cb, send_ctx, 72, "جاري التثبيت عبر Lockdown...");
-    install_app(&provider, signed_app_path, |pct| {
+    emit_progress(progress_cb, send_ctx, 72, "جاري تثبيت التحديث على نفس التطبيق...");
+    match install_app(&provider, signed_app_path, |pct| {
         let mapped = 72 + ((pct as f64 * 0.27) as i32);
         emit_progress(
             progress_cb,
@@ -724,11 +800,34 @@ async fn install_via_lockdown(
         );
     })
     .await
-    .map_err(|e| match rsd_err_note {
-        Some(rsd_e) => format!("{rsd_e} | Lockdown: {e}"),
-        None => format!("Lockdown: {e}"),
-    })?;
-
-    Ok(())
+    {
+        Ok(()) => return Ok(()),
+        Err(direct_err) => {
+            if let Ok(proxy) = CoreDeviceProxy::connect(&provider).await {
+                let rsd_port = proxy.tunnel_info().server_rsd_port;
+                if let Ok(adapter) = proxy.create_software_tunnel() {
+                    let mut handle = adapter.to_async_handle();
+                    if let Ok(rsd_stream) = handle.connect(rsd_port).await {
+                        if let Ok(mut rsd) = RsdHandshake::new(rsd_stream).await {
+                            emit_progress(progress_cb, send_ctx, 72, "جاري التثبيت عبر CoreDevice...");
+                            install_app_rsd(&mut handle, &mut rsd, signed_app_path, |pct| {
+                                let mapped = 72 + ((pct as f64 * 0.27) as i32);
+                                emit_progress(
+                                    progress_cb,
+                                    send_ctx,
+                                    mapped.clamp(72, 99),
+                                    &format!("جاري التثبيت على الآيفون ({pct}%)..."),
+                                );
+                            })
+                            .await
+                            .map_err(|e| format!("Lockdown: {direct_err} | CoreDevice RSD: {e}"))?;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            Err(format!("Lockdown: {direct_err}"))
+        }
+    }
 }
 
