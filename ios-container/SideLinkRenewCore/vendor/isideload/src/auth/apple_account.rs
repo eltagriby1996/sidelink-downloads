@@ -94,6 +94,7 @@ enum SmsSendOutcome {
     /// Apple rejected the requested phone number id but supplied the
     /// numbers that are actually valid on the account.
     StaleNumber(Vec<TrustedNumber>),
+    Cooldown(String),
     ServiceError(SMSTwoFactorError),
 }
 
@@ -227,9 +228,10 @@ impl AppleAccount {
                 }
                 LoginState::NeedsDevice2FA => {
                     self.update_trusted_numbers().await;
-                    self.send_trusted_device_2fa()
-                        .await
-                        .context("Failed to complete trusted device 2FA")?;
+                    if let Err(e) = self.send_trusted_device_2fa().await {
+                        warn!("Trusted device push failed, falling back to manual code entry: {}", e);
+                        self.last_error = Some("أدخل رمز التحقق من جهازك الموثوق أو من الإعدادات ← حساب Apple ← الحصول على رمز التحقق.".into());
+                    }
                     self.login_state = LoginState::NeedsDevice2FAVerification;
                 }
                 LoginState::NeedsDevice2FAVerification => {
@@ -244,24 +246,35 @@ impl AppleAccount {
                     self.last_error = None;
                     match response {
                         TwoFactorCallbackResponse::SubmitCode(code) => {
-                            match self.verify_trusted_device_2fa(code.clone()).await {
-                                Ok(next) => self.login_state = next,
-                                Err(dev_err) => {
-                                    if let Some(num_id) = self
-                                        .trusted_phone_numbers
-                                        .as_ref()
-                                        .and_then(|v| v.first())
-                                        .map(|n| n.id)
-                                    {
-                                        self.login_state = self
-                                            .verify_sms_2fa(code, num_id)
-                                            .await
-                                            .context("Failed to verify 2FA code")?;
-                                    } else {
-                                        Err(dev_err)
-                                            .context("Failed to verify trusted device 2FA")?;
+                            let dev_res = self.verify_trusted_device_2fa(code.clone()).await;
+                            let need_sms_try = matches!(dev_res, Err(_) | Ok(LoginState::NeedsDevice2FAVerification));
+                            if !need_sms_try {
+                                self.login_state = dev_res?;
+                            } else if let Some(num_id) = self
+                                .trusted_phone_numbers
+                                .as_ref()
+                                .and_then(|v| v.first())
+                                .map(|n| n.id)
+                            {
+                                match self.verify_sms_2fa(code, num_id).await {
+                                    Ok(LoginState::NeedsLogin) => {
+                                        self.last_error = None;
+                                        self.login_state = LoginState::NeedsLogin;
+                                    }
+                                    Ok(LoginState::LoggedIn) => {
+                                        self.last_error = None;
+                                        self.login_state = LoginState::LoggedIn;
+                                    }
+                                    _ => {
+                                        if let Ok(state) = dev_res {
+                                            self.login_state = state;
+                                        } else {
+                                            self.login_state = LoginState::NeedsDevice2FAVerification;
+                                        }
                                     }
                                 }
+                            } else {
+                                self.login_state = dev_res.context("Failed to verify trusted device 2FA")?;
                             }
                         }
                         TwoFactorCallbackResponse::SendSms(selected_number_id) => {
@@ -584,32 +597,20 @@ impl AppleAccount {
                 );
                 return Ok(LoginState::NeedsDevice2FAVerification);
             }
+            SmsSendOutcome::Cooldown(msg) => {
+                warn!("SMS 2FA cooldown reached: {}", msg);
+                let _ = self.send_trusted_device_2fa().await;
+                self.last_error = Some(msg);
+                return Ok(LoginState::NeedsDevice2FAVerification);
+            }
             SmsSendOutcome::ServiceError(error) => {
-                if error.code == "-28248" {
-                    warn!("{} - {}", error.title, error.message);
-                    let _ = self.send_trusted_device_2fa().await;
-                    self.last_error = Some(format!(
-                        "Apple رفضت SMS ({} - {}). تم إرسال طلب التحقق لأجهزتك الموثوقة — أدخل الرمز المكون من 6 أرقام.",
-                        error.title, error.message
-                    ));
-                    return Ok(LoginState::NeedsDevice2FAVerification);
-                }
-
-                if matches!(error.code.as_str(), "-22979" | "-22981") {
-                    // Apple refused to send a new SMS, but the last code sent is
-                    // still valid: keep the selected number and let the user
-                    // enter it without triggering another send.
-                    warn!("{} - {}", error.title, error.message);
-                    self.last_error = format!("{} - {}", error.title, error.message).into();
-                    return Ok(LoginState::NeedsSMS2FAVerification(id));
-                }
-
-                bail!(
-                    "SMS 2FA request failed (code {}): {} - {}",
-                    error.code,
-                    error.title,
-                    error.message
-                );
+                warn!("SMS 2FA service notice ({}): {} - {}", error.code, error.title, error.message);
+                let _ = self.send_trusted_device_2fa().await;
+                self.last_error = Some(format!(
+                    "تنبيه SMS ({}): {} — تم التحويل للأجهزة الموثوقة. اضغط السماح أو هات الكود من الإعدادات ← حساب Apple ← الحصول على رمز التحقق.",
+                    error.code, error.message
+                ));
+                return Ok(LoginState::NeedsDevice2FAVerification);
             }
         }
 
@@ -689,11 +690,18 @@ impl AppleAccount {
             && challenge.challenge_type == "verification"
             && challenge.authentication_type == "hsa2"
             && challenge.security_code.length == 6
-            && !challenge.security_code.too_many_codes_sent
-            && !challenge.security_code.too_many_codes_validated
-            && !challenge.security_code.security_code_locked
-            && !challenge.security_code.security_code_cooldown
         {
+            if challenge.security_code.too_many_codes_sent
+                || challenge.security_code.too_many_codes_validated
+                || challenge.security_code.security_code_locked
+                || challenge.security_code.security_code_cooldown
+            {
+                return Ok(SmsSendOutcome::Cooldown(
+                    "تم الوصول للحد المؤقت لرسائل SMS. تم تحويل التحقق للأجهزة الموثوقة — اضغط السماح أو هات الرمز من الإعدادات ← حساب Apple ← الحصول على رمز التحقق."
+                        .to_string(),
+                ));
+            }
+
             if challenge.trusted_phone_number.id == requested_number_id
                 && challenge
                     .trusted_phone_numbers
