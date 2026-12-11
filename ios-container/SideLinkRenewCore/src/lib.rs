@@ -113,11 +113,38 @@ struct TwoFaPromptPayload {
     last_error: Option<String>,
 }
 
+const BUILTIN_ANISETTE_V3_SERVERS: &[&str] = &[
+    "https://ani.idevicehacked.com",
+    "https://mac-ani.jkcoxson.com",
+    "https://ani.iloader.app",
+];
+
+fn sanitize_host_slug(url: &str) -> String {
+    let trimmed = url
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    trimmed
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' })
+        .collect()
+}
+
+fn is_transient_anisette_error(err_lower: &str) -> bool {
+    err_lower.contains("anisette")
+        || err_lower.contains("provisioning")
+        || err_lower.contains("provision")
+        || err_lower.contains("deadline has elapsed")
+        || err_lower.contains("timed out")
+        || err_lower.contains("client info")
+        || err_lower.contains("websocket")
+}
+
 async fn verify_pro_subscription(
     api_base: &str,
     pro_key: &str,
     device_udid: &str,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     let key = pro_key.trim().to_uppercase();
     if key.is_empty() {
         return Err("يرجى إدخال كود اشتراك SideLink Pro أولاً.".to_string());
@@ -147,7 +174,24 @@ async fn verify_pro_subscription(
         .map_err(|e| format!("استجابة غير صالحة من الخادم: {e}"))?;
 
     if body.get("valid").and_then(|v| v.as_bool()) == Some(true) {
-        Ok(())
+        let mut servers: Vec<String> = Vec::new();
+        if let Some(arr) = body.get("anisetteV3Servers").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    let clean = s.trim().trim_end_matches('/').to_string();
+                    if !clean.is_empty() && !servers.contains(&clean) {
+                        servers.push(clean);
+                    }
+                }
+            }
+        }
+        for &builtin in BUILTIN_ANISETTE_V3_SERVERS {
+            let clean = builtin.to_string();
+            if !servers.contains(&clean) {
+                servers.push(clean);
+            }
+        }
+        Ok(servers)
     } else {
         let reason = body
             .get("reason")
@@ -161,65 +205,89 @@ async fn login_apple_account(
     apple_id: &str,
     password: &str,
     storage_dir: &Path,
+    anisette_servers: &[String],
     twofa_cb: SlTwoFaCb,
     ctx: SendPtr,
 ) -> Result<AppleAccount, String> {
-    let anisette_dir = storage_dir.join("anisette");
-    let _ = std::fs::create_dir_all(&anisette_dir);
+    let mut last_err: Option<String> = None;
 
-    let anisette = RemoteV3AnisetteProvider::new(
-        "https://ani.iloader.app",
-        Box::new(FsStorage::new(anisette_dir)),
-        "0".to_string(),
-    )
-    .map_err(|e| format!("Anisette setup failed: {e}"))?;
+    for server_url in anisette_servers {
+        let slug = sanitize_host_slug(server_url);
+        let anisette_dir = storage_dir.join("anisette").join(slug);
+        let _ = std::fs::create_dir_all(&anisette_dir);
 
-    let twofa_handler = move |params: TwoFactorCallbackParams| {
-        let cb = twofa_cb;
-        let ctx_ptr = ctx;
-        async move {
-            let Some(cb_fn) = cb else {
-                return Ok::<TwoFactorCallbackResponse, rootcause::Report>(
-                    TwoFactorCallbackResponse::Abort,
-                );
-            };
-            let prompt_str = serde_json::to_string(&TwoFaPromptPayload {
-                sms: params.sms,
-                unknown: params.unknown,
-                last_error: params.last_error,
-            })
-            .unwrap_or_else(|_| "{}".to_string());
-            let c_prompt = cstr(prompt_str);
-            let mut buf = vec![0i8; 64];
-            let accepted = cb_fn(
-                ctx_ptr.as_ptr(),
-                c_prompt,
-                buf.as_mut_ptr() as *mut c_char,
-                buf.len(),
-            );
-            unsafe { sl_string_free(c_prompt) };
-            if accepted != 1 {
-                return Ok::<TwoFactorCallbackResponse, rootcause::Report>(
-                    TwoFactorCallbackResponse::Abort,
-                );
+        let anisette = match RemoteV3AnisetteProvider::new(
+            server_url,
+            Box::new(FsStorage::new(anisette_dir)),
+            "0".to_string(),
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                last_err = Some(format!("Anisette setup failed ({server_url}): {e}"));
+                continue;
             }
-            let code = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }
-                .to_string_lossy()
-                .trim()
-                .to_string();
-            if code.is_empty() {
-                Ok(TwoFactorCallbackResponse::Abort)
-            } else {
-                Ok(TwoFactorCallbackResponse::SubmitCode(code))
+        };
+
+        let twofa_handler = move |params: TwoFactorCallbackParams| {
+            let cb = twofa_cb;
+            let ctx_ptr = ctx;
+            async move {
+                let Some(cb_fn) = cb else {
+                    return Ok::<TwoFactorCallbackResponse, rootcause::Report>(
+                        TwoFactorCallbackResponse::Abort,
+                    );
+                };
+                let prompt_str = serde_json::to_string(&TwoFaPromptPayload {
+                    sms: params.sms,
+                    unknown: params.unknown,
+                    last_error: params.last_error,
+                })
+                .unwrap_or_else(|_| "{}".to_string());
+                let c_prompt = cstr(prompt_str);
+                let mut buf = vec![0i8; 64];
+                let accepted = cb_fn(
+                    ctx_ptr.as_ptr(),
+                    c_prompt,
+                    buf.as_mut_ptr() as *mut c_char,
+                    buf.len(),
+                );
+                unsafe { sl_string_free(c_prompt) };
+                if accepted != 1 {
+                    return Ok::<TwoFactorCallbackResponse, rootcause::Report>(
+                        TwoFactorCallbackResponse::Abort,
+                    );
+                }
+                let code = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }
+                    .to_string_lossy()
+                    .trim()
+                    .to_string();
+                if code.is_empty() {
+                    Ok(TwoFactorCallbackResponse::Abort)
+                } else {
+                    Ok(TwoFactorCallbackResponse::SubmitCode(code))
+                }
+            }
+        };
+
+        match AppleAccount::builder(apple_id)
+            .anisette_provider(anisette)
+            .login(password, twofa_handler)
+            .await
+        {
+            Ok(account) => return Ok(account),
+            Err(e) => {
+                let err_str = format!("فشل تسجيل دخول Apple ID: {e}");
+                let lower = err_str.to_ascii_lowercase();
+                if is_transient_anisette_error(&lower) {
+                    last_err = Some(err_str);
+                    continue;
+                }
+                return Err(err_str);
             }
         }
-    };
+    }
 
-    AppleAccount::builder(apple_id)
-        .anisette_provider(anisette)
-        .login(password, twofa_handler)
-        .await
-        .map_err(|e| format!("فشل تسجيل دخول Apple ID: {e}"))
+    Err(last_err.unwrap_or_else(|| "فشل الاتصال بجميع خوادم Anisette V3.".to_string()))
 }
 
 #[unsafe(no_mangle)]
@@ -251,9 +319,16 @@ pub unsafe extern "C" fn sl_apple_login(
     };
 
     let res = rt.block_on(async move {
-        verify_pro_subscription(&api_base, &pro_key, &device_udid).await?;
-        let mut account =
-            login_apple_account(&apple_id, &password, &storage, twofa_cb, send_ctx).await?;
+        let anisette_servers = verify_pro_subscription(&api_base, &pro_key, &device_udid).await?;
+        let mut account = login_apple_account(
+            &apple_id,
+            &password,
+            &storage,
+            &anisette_servers,
+            twofa_cb,
+            send_ctx,
+        )
+        .await?;
         let _dev = DeveloperSession::from_account(&mut account)
             .await
             .map_err(|e| format!("تعذر فتح جلسة المطور: {e}"))?;
@@ -311,11 +386,18 @@ pub unsafe extern "C" fn sl_self_renew_install(
 
     let res = rt.block_on(async move {
         emit_progress(progress_cb, send_ctx, 5, "التحقق من اشتراك SideLink Pro...");
-        verify_pro_subscription(&api_base, &pro_key, &device_udid).await?;
+        let anisette_servers = verify_pro_subscription(&api_base, &pro_key, &device_udid).await?;
 
         emit_progress(progress_cb, send_ctx, 15, "الاتصال بحساب Apple ID...");
-        let mut account =
-            login_apple_account(&apple_id, &password, &storage, twofa_cb, send_ctx).await?;
+        let mut account = login_apple_account(
+            &apple_id,
+            &password,
+            &storage,
+            &anisette_servers,
+            twofa_cb,
+            send_ctx,
+        )
+        .await?;
 
         let dev_session = DeveloperSession::from_account(&mut account)
             .await
