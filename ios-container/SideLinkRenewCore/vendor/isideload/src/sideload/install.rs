@@ -16,7 +16,7 @@ use std::{future::Future, path::Path};
 const AFC_UPLOAD_CHUNK_SIZE: usize = if cfg!(target_arch = "wasm32") {
     8 * 1024
 } else {
-    1024 * 1024
+    64 * 1024
 };
 
 /// Installs an ***already signed*** app onto your device.

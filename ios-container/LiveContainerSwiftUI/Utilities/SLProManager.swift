@@ -221,19 +221,21 @@ final class SLProManager: ObservableObject {
     }
 
     func installBundledPairingIfNeeded() {
-        let fm = FileManager.default
         let _ = pairingDirectory
 
         // 1. RemotePairing plist (iOS 17.4+ / 18+ RSD tunnel over LocalDevVPN)
+        // Always sync from bundle if changed so re-installing via USB replaces any stale pairing keys.
         let rpCandidates: [URL?] = [
             Bundle.main.url(forResource: "SideLinkRemotePairing", withExtension: "plist"),
             Bundle.main.url(forResource: "RPPairing", withExtension: "plist"),
         ]
         if let rpSource = rpCandidates.compactMap({ $0 }).first,
            let rpData = try? Data(contentsOf: rpSource),
-           !rpData.isEmpty,
-           !fm.fileExists(atPath: remotePairingFileUrl.path) {
-            try? rpData.write(to: remotePairingFileUrl, options: .atomic)
+           !rpData.isEmpty {
+            let existingRp = try? Data(contentsOf: remotePairingFileUrl)
+            if existingRp != rpData {
+                try? rpData.write(to: remotePairingFileUrl, options: .atomic)
+            }
         }
 
         // 2. Traditional Lockdown pairing plist fallback
@@ -243,9 +245,11 @@ final class SLProManager: ObservableObject {
         ]
         if let ldSource = lockdownCandidates.compactMap({ $0 }).first,
            let ldData = try? Data(contentsOf: ldSource),
-           !ldData.isEmpty,
-           !fm.fileExists(atPath: lockdownPairingFileUrl.path) {
-            try? ldData.write(to: lockdownPairingFileUrl, options: .atomic)
+           !ldData.isEmpty {
+            let existingLd = try? Data(contentsOf: lockdownPairingFileUrl)
+            if existingLd != ldData {
+                try? ldData.write(to: lockdownPairingFileUrl, options: .atomic)
+            }
         }
 
         refreshEnvironmentState()

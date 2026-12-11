@@ -649,7 +649,7 @@ async fn install_via_remote_pairing(
     let rsd_port = tunnel.info.server_rsd_port;
 
     let mut adapter = Adapter::new(Box::new(tunnel.into_inner()), client_ip, server_ip);
-    adapter.set_mss(mtu.saturating_sub(60));
+    adapter.set_mss(mtu.saturating_sub(60).clamp(536, 1380));
     let mut handle = adapter.to_async_handle();
     let rsd_stream = handle
         .connect(rsd_port)
@@ -693,6 +693,7 @@ async fn install_via_lockdown(
         label: "SideLink".to_string(),
     };
 
+    let mut rsd_err_note: Option<String> = None;
     if let Ok(proxy) = CoreDeviceProxy::connect(&provider).await {
         let rsd_port = proxy.tunnel_info().server_rsd_port;
         if let Ok(adapter) = proxy.create_software_tunnel() {
@@ -700,7 +701,7 @@ async fn install_via_lockdown(
             if let Ok(rsd_stream) = handle.connect(rsd_port).await {
                 if let Ok(mut rsd) = RsdHandshake::new(rsd_stream).await {
                     emit_progress(progress_cb, send_ctx, 72, "جاري التثبيت عبر CoreDevice...");
-                    install_app_rsd(&mut handle, &mut rsd, signed_app_path, |pct| {
+                    match install_app_rsd(&mut handle, &mut rsd, signed_app_path, |pct| {
                         let mapped = 72 + ((pct as f64 * 0.27) as i32);
                         emit_progress(
                             progress_cb,
@@ -710,8 +711,12 @@ async fn install_via_lockdown(
                         );
                     })
                     .await
-                    .map_err(|e| format!("فشل التثبيت (CoreDevice RSD): {e}"))?;
-                    return Ok(());
+                    {
+                        Ok(()) => return Ok(()),
+                        Err(e) => {
+                            rsd_err_note = Some(format!("CoreDevice RSD: {e}"));
+                        }
+                    }
                 }
             }
         }
@@ -728,7 +733,10 @@ async fn install_via_lockdown(
         );
     })
     .await
-    .map_err(|e| format!("فشل التثبيت عبر Lockdown: {e}"))?;
+    .map_err(|e| match rsd_err_note {
+        Some(rsd_e) => format!("{rsd_e} | Lockdown: {e}"),
+        None => format!("Lockdown: {e}"),
+    })?;
 
     Ok(())
 }
