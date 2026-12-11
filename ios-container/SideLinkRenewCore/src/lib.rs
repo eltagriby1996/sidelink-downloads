@@ -1,8 +1,7 @@
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use idevice::core_device_proxy::CoreDeviceProxy;
@@ -231,21 +230,10 @@ async fn login_apple_account(
             }
         };
 
-        let auto_sms_retried = Arc::new(AtomicBool::new(false));
         let twofa_handler = move |params: TwoFactorCallbackParams| {
             let cb = twofa_cb;
             let ctx_ptr = ctx;
-            let retried_flag = auto_sms_retried.clone();
             async move {
-                if params.unknown
-                    && params.numbers.len() == 1
-                    && !retried_flag.swap(true, Ordering::SeqCst)
-                {
-                    return Ok::<TwoFactorCallbackResponse, rootcause::Report>(
-                        TwoFactorCallbackResponse::SendSms(params.numbers[0].id),
-                    );
-                }
-
                 let Some(cb_fn) = cb else {
                     return Ok::<TwoFactorCallbackResponse, rootcause::Report>(
                         TwoFactorCallbackResponse::Abort,

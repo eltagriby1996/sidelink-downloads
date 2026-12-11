@@ -9,7 +9,7 @@ name = "sl_renew"
 crate-type = ["staticlib"]
 
 [dependencies]
-isideload = { version = "0.6.0", default-features = false, features = ["install", "fs-storage", "tokio-mt"] }
+isideload = { path = "vendor/isideload", default-features = false, features = ["install", "fs-storage", "tokio-mt"] }
 idevice = { version = "0.1.68", default-features = false, features = [
   "afc",
   "core_device_proxy",

@@ -85,6 +85,7 @@ final class SLProManager: ObservableObject {
 
     @Published var twoFaPromptPresented: Bool = false
     @Published var twoFaPromptHint: String = "أدخل رمز التحقق المكوّن من 6 أرقام المرسل لأجهزتك."
+    @Published var twoFaErrorNote: String = ""
     @Published var twoFaCodeInput: String = ""
     @Published var twoFaIsSms: Bool = false
     @Published var twoFaIsUnknown: Bool = false
@@ -342,7 +343,8 @@ final class SLProManager: ObservableObject {
     // MARK: - 2FA Semaphore Bridge
 
     func requestTwoFactorCodeBlocking(promptJson: String) -> String? {
-        var hint = "أدخل رمز التحقق المكوّن من 6 أرقام المرسل إلى أجهزة Apple الخاصة بك."
+        var hint = "أدخل رمز التحقق المكوّن من 6 أرقام المرسل إلى أجهزة Apple أو من الإعدادات ← حساب Apple."
+        var errorNote = ""
         var isSms = false
         var isUnknown = false
         var parsedNumbers: [(id: UInt32, label: String)] = []
@@ -363,11 +365,11 @@ final class SLProManager: ObservableObject {
             }
 
             if let lastErr = obj["last_error"] as? String, !lastErr.isEmpty {
-                hint = isUnknown
-                    ? "اختر طريقة إرسال رمز التحقق المناسبة لحسابك:"
-                    : "الرمز غير صحيح (\(lastErr)). أعد الإدخال أو اطلب رمزاً جديداً:"
-            } else if isUnknown {
-                hint = "اختر طريقة التحقق لحساب Apple ID (أجهزتك أو رسالة SMS):"
+                errorNote = lastErr
+            }
+
+            if isUnknown {
+                hint = "أدخل رمز التحقق المكون من 6 أرقام (من جهازك أو الإعدادات) أو اختر وسيلة إرسال:"
             } else if isSms {
                 let targetPhone = parsedNumbers.first(where: { $0.id == selectedId })?.label ?? "رقمك الموثوق"
                 hint = "أدخل رمز التحقق SMS المكوّن من 6 أرقام المرسل إلى (\(targetPhone)):"
@@ -382,6 +384,7 @@ final class SLProManager: ObservableObject {
 
         Task { @MainActor in
             self.twoFaPromptHint = hint
+            self.twoFaErrorNote = errorNote
             self.twoFaIsSms = isSms
             self.twoFaIsUnknown = isUnknown
             self.twoFaTrustedNumbers = parsedNumbers
@@ -980,34 +983,38 @@ struct SLProRenewalSheet: View {
                         Section {
                             Text(proManager.twoFaPromptHint)
                                 .font(.subheadline)
-                            if !proManager.twoFaIsUnknown {
-                                TextField("123456", text: $proManager.twoFaCodeInput)
-                                    .keyboardType(.numberPad)
-                                    .font(.title2.monospaced())
+                            if !proManager.twoFaErrorNote.isEmpty {
+                                Text(proManager.twoFaErrorNote)
+                                    .font(.caption)
+                                    .foregroundColor(.orange)
                             }
+                            TextField("123456", text: $proManager.twoFaCodeInput)
+                                .keyboardType(.numberPad)
+                                .font(.title2.monospaced())
+                            Button("تأكيد الرمز") {
+                                proManager.submitTwoFactorCode()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(proManager.twoFaCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         } header: {
                             Text("تحقق Apple ذو الخطوتين (2FA)")
-                        }
-
-                        if !proManager.twoFaIsUnknown {
-                            Section {
-                                Button("تأكيد الرمز") {
-                                    proManager.submitTwoFactorCode()
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .disabled(proManager.twoFaCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                                Button("إعادة إرسال الرمز") {
-                                    proManager.submitTwoFactorAction("r")
-                                }
-                            }
+                        } footer: {
+                            Text("تقدر دايماً تجيب رمز 6 أرقام من: الإعدادات ← اسمك/حساب Apple ← تسجيل الدخول والأمان ← المصادقة ← الحصول على رمز التحقق.")
                         }
 
                         Section {
                             Button {
                                 proManager.submitTwoFactorAction("d")
                             } label: {
-                                Label("إرسال الرمز إلى أجهزتي الموثوقة (Apple Devices)", systemImage: "iphone.and.arrow.forward")
+                                Label("إرسال إشعار لأجهزتي الموثوقة (Apple Devices)", systemImage: "iphone.and.arrow.forward")
+                            }
+
+                            if !proManager.twoFaIsUnknown {
+                                Button {
+                                    proManager.submitTwoFactorAction("r")
+                                } label: {
+                                    Label("إعادة إرسال الرمز", systemImage: "arrow.clockwise")
+                                }
                             }
 
                             ForEach(proManager.twoFaTrustedNumbers, id: \.id) { item in
@@ -1018,7 +1025,7 @@ struct SLProRenewalSheet: View {
                                 }
                             }
                         } header: {
-                            Text("طرق استلام الرمز المتاحة")
+                            Text("طرق إرسال الرمز المتاحة")
                         }
 
                         Section {
