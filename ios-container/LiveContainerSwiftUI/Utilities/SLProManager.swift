@@ -699,6 +699,7 @@ final class SLProManager: ObservableObject {
             lastRenewSucceeded = ok
             if ok {
                 saveAppleCredentials(email: email, password: password, verified: true)
+                AppDelegate.syncUsbInjectedCertificateIfPresent()
             }
             refreshEnvironmentState()
         }

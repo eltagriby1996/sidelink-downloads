@@ -104,9 +104,16 @@ import UserNotifications
         let fm = FileManager.default
         let candidateDirs = [
             LCPath.docPath,
-            LCPath.docPath.appendingPathComponent("SideStore")
+            LCPath.docPath.appendingPathComponent("SideStore"),
+            Bundle.main.bundleURL,
         ]
-        for dir in candidateDirs {
+        // Prefer the newest cert.p12 across Documents (USB/Self-Renew) and Bundle.main (embedded install)
+        let sortedDirs = candidateDirs.sorted { lhs, rhs in
+            let lDate = (try? lhs.appendingPathComponent("cert.p12").resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let rDate = (try? rhs.appendingPathComponent("cert.p12").resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return lDate > rDate
+        }
+        for dir in sortedDirs {
             let p12URL = dir.appendingPathComponent("cert.p12")
             guard fm.fileExists(atPath: p12URL.path),
                   let certData = try? Data(contentsOf: p12URL),

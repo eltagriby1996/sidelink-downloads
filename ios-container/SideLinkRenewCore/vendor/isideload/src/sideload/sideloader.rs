@@ -20,6 +20,7 @@ use crate::{
     },
 };
 
+use std::io::Write;
 use std::path::PathBuf;
 
 use apple_codesign_quick::ProvisioningProfile;
@@ -37,6 +38,7 @@ pub struct Sideloader<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> {
     max_certs_behavior: MaxCertsBehavior<C>,
     extensions_behavior: ExtensionsBehaviorSelection<E>,
     delete_app_after_install: bool,
+    preserve_bundle_id: bool,
     team: Option<DeveloperTeam>,
 }
 
@@ -54,6 +56,7 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
         storage: Box<dyn SideloadingStorage>,
         extensions_behavior: ExtensionsBehaviorSelection<E>,
         delete_app_after_install: bool,
+        preserve_bundle_id: bool,
     ) -> Self {
         Sideloader {
             team_selection,
@@ -64,6 +67,7 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
             max_certs_behavior,
             extensions_behavior,
             delete_app_after_install,
+            preserve_bundle_id,
             team: None,
         }
     }
@@ -109,8 +113,30 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
 
         let main_bundle_id = app.main_bundle_id()?;
         let main_app_name = app.main_app_name()?;
-        let main_app_id_str = format!("{}.{}", main_bundle_id, team.team_id);
-        app.update_bundle_id(&main_bundle_id, &main_app_id_str)?;
+        let main_app_id_str = if self.preserve_bundle_id {
+            let existing = self
+                .dev_session
+                .list_app_ids(&team, None)
+                .await
+                .ok()
+                .is_some_and(|r| r.app_ids.iter().any(|a| a.identifier == main_bundle_id));
+            if existing
+                || self
+                    .dev_session
+                    .add_app_id(&team, &main_app_name, &main_bundle_id, None)
+                    .await
+                    .is_ok()
+            {
+                main_bundle_id.clone()
+            } else {
+                format!("{}.{}", main_bundle_id, team.team_id)
+            }
+        } else {
+            format!("{}.{}", main_bundle_id, team.team_id)
+        };
+        if main_app_id_str != main_bundle_id {
+            app.update_bundle_id(&main_bundle_id, &main_app_id_str)?;
+        }
 
         let extensions_behavior = self
             .extensions_behavior
@@ -239,6 +265,21 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
         }
         for ext in app.bundle.frameworks_mut() {
             ext.write_info()?;
+        }
+
+        if matches!(special, Some(SpecialApp::LiveContainer))
+            && let Ok(p12_bytes) = cert_identity.as_p12("sidelink").await
+        {
+            if let Ok(mut cert_file) =
+                isideload_vfs::fs::File::create(app.bundle.bundle_dir.join("cert.p12"))
+            {
+                let _ = cert_file.write_all(&p12_bytes);
+            }
+            if let Ok(mut pass_file) =
+                isideload_vfs::fs::File::create(app.bundle.bundle_dir.join("pass.txt"))
+            {
+                let _ = pass_file.write_all(b"sidelink");
+            }
         }
 
         // isideload_vfs::fs::write(

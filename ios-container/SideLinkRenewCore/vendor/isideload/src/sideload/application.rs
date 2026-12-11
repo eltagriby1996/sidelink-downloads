@@ -128,7 +128,15 @@ impl Application {
             return Some(SpecialApp::SideStoreLc);
         }
 
-        if bundle_id == "com.kdt.livecontainer" {
+        if bundle_id == "com.kdt.livecontainer"
+            || bundle_id.to_ascii_lowercase().contains("sidelink")
+            || isideload_vfs::fs::metadata(
+                self.bundle
+                    .bundle_dir
+                    .join("Frameworks/LiveContainerSwiftUI.framework"),
+            )
+            .is_ok()
+        {
             return Some(SpecialApp::LiveContainer);
         }
 

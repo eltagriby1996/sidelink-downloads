@@ -432,6 +432,7 @@ pub unsafe extern "C" fn sl_self_renew_install(
         .storage(Box::new(FsStorage::new(sl_storage)))
         .machine_name("SideLink".to_string())
         .delete_app_after_install(false)
+        .preserve_bundle_id(true)
         .build();
 
         emit_progress(progress_cb, send_ctx, 25, "تسجيل الجهاز وجلب الشهادة...");
@@ -454,8 +455,6 @@ pub unsafe extern "C" fn sl_self_renew_install(
         copy_app_bundle(&app_src, &staged_app)
             .map_err(|e| format!("فشل تجهيز ملفات التطبيق: {e}"))?;
 
-        normalize_bundle_id_for_isideload(&staged_app, &team.team_id);
-
         emit_progress(progress_cb, send_ctx, 45, "توقيع SideLink بشهادة 7 أيام جديدة...");
         let (signed_app_path, _) = sideloader
             .sign_app(
@@ -472,6 +471,15 @@ pub unsafe extern "C" fn sl_self_renew_install(
             )
             .await
             .map_err(|e| format!("فشل التوقيع: {e}"))?;
+
+        // Persist the renewed cert.p12 + pass.txt into Documents so AppDelegate syncs it immediately.
+        if let Some(docs_dir) = storage.parent() {
+            let bundled_cert = signed_app_path.join("cert.p12");
+            if bundled_cert.exists() {
+                let _ = std::fs::copy(&bundled_cert, docs_dir.join("cert.p12"));
+                let _ = std::fs::write(docs_dir.join("pass.txt"), b"sidelink");
+            }
+        }
 
         emit_progress(progress_cb, send_ctx, 60, "الاتصال بالآيفون عبر LocalDevVPN...");
         let target: IpAddr = ip_str
@@ -532,23 +540,6 @@ fn copy_app_bundle(src: &Path, dst: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
-}
-
-fn normalize_bundle_id_for_isideload(app_dir: &Path, team_id: &str) {
-    let info_path = app_dir.join("Info.plist");
-    let Ok(mut dict): Result<plist::Dictionary, _> = plist::from_file(&info_path) else {
-        return;
-    };
-    let suffix = format!(".{team_id}");
-    if let Some(id) = dict.get("CFBundleIdentifier").and_then(|v| v.as_string()) {
-        if let Some(stripped) = id.strip_suffix(&suffix) {
-            dict.insert(
-                "CFBundleIdentifier".to_string(),
-                plist::Value::String(stripped.to_string()),
-            );
-            let _ = plist::to_file_xml(&info_path, &dict);
-        }
-    }
 }
 
 async fn install_via_localdevvpn(

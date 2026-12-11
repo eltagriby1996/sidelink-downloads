@@ -81,6 +81,7 @@ pub struct SideloaderBuilder<C: MaxCertsCallback, E: ExtensionsBehaviorCallback>
     storage: Option<Box<dyn SideloadingStorage>>,
     machine_name: Option<String>,
     delete_app_after_install: bool,
+    preserve_bundle_id: bool,
 }
 
 impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> SideloaderBuilder<C, E> {
@@ -94,6 +95,7 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> SideloaderBuilder<C, E>
             apple_email,
             max_certs_behavior: None,
             delete_app_after_install: true,
+            preserve_bundle_id: false,
             extensions_behavior: None,
         }
     }
@@ -138,6 +140,12 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> SideloaderBuilder<C, E>
         self
     }
 
+    /// Keep the app's existing bundle identifier when renewing in-place if registered or claimable on the team. Defaults to `false`.
+    pub fn preserve_bundle_id(mut self, preserve: bool) -> Self {
+        self.preserve_bundle_id = preserve;
+        self
+    }
+
     pub fn extensions_behavior(mut self, behavior: ExtensionsBehaviorSelection<E>) -> Self {
         self.extensions_behavior = Some(behavior);
         self
@@ -162,6 +170,7 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> SideloaderBuilder<C, E>
                     ExtensionsBehavior::RegisterAll,
                 )),
             self.delete_app_after_install,
+            self.preserve_bundle_id,
         )
     }
 }
