@@ -438,9 +438,9 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
         .await
         .context("Failed to retrieve certificate identity")?;
 
-        cert_identity
+        Ok(cert_identity
             .as_p12(password)
             .await
-            .context("Failed to export certificate identity as PKCS#12")
+            .context("Failed to export certificate identity as PKCS#12")?)
     }
 }
