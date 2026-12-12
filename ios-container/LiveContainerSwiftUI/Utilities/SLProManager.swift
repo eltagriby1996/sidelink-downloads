@@ -3,6 +3,7 @@ import SwiftUI
 import UIKit
 import Security
 import Darwin
+import UniformTypeIdentifiers
 #if canImport(AppIntents)
 import AppIntents
 #endif
@@ -1163,5 +1164,569 @@ struct SLProRenewalSheet: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - Container Backup & Data Restore Manager
+
+struct SLBackupFileItem: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let url: URL
+    let sizeBytes: Int64
+    let sizeText: String
+    let date: Date
+    let isFullBackup: Bool
+}
+
+final class SLBackupManager: ObservableObject {
+    static let shared = SLBackupManager()
+
+    @Published var savedBackups: [SLBackupFileItem] = []
+    @Published var isBusy: Bool = false
+    @Published var busyText: String = ""
+
+    private init() {
+        refreshBackupList()
+    }
+
+    var backupsDirectory: URL {
+        let dir = LCPath.docPath.appendingPathComponent("SideLinkBackups", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    func refreshBackupList() {
+        let fm = FileManager.default
+        let dir = backupsDirectory
+        guard let urls = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            DispatchQueue.main.async { self.savedBackups = [] }
+            return
+        }
+
+        let formatter = ByteCountFormatter()
+        formatter.allowedUnits = [.useKB, .useMB, .useGB]
+        formatter.countStyle = .file
+
+        var items: [SLBackupFileItem] = []
+        for url in urls {
+            let ext = url.pathExtension.lowercased()
+            guard ext == "slbackup" || ext == "zip" else { continue }
+            let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let size = Int64(vals?.fileSize ?? 0)
+            let date = vals?.contentModificationDate ?? Date.distantPast
+            let name = url.lastPathComponent
+            items.append(SLBackupFileItem(
+                id: url.path,
+                name: name,
+                url: url,
+                sizeBytes: size,
+                sizeText: formatter.string(fromByteCount: size),
+                date: date,
+                isFullBackup: name.hasPrefix("SideLink_Full_")
+            ))
+        }
+        items.sort { $0.date > $1.date }
+
+        if Thread.isMainThread {
+            self.savedBackups = items
+        } else {
+            DispatchQueue.main.async {
+                self.savedBackups = items
+            }
+        }
+    }
+
+    func deleteBackup(_ item: SLBackupFileItem) throws {
+        try FileManager.default.removeItem(at: item.url)
+        refreshBackupList()
+    }
+
+    // MARK: - Keychain Export / Restore
+
+    private func sanitizePlistValue(_ val: Any) -> Any? {
+        if val is Data || val is String || val is NSNumber || val is Date {
+            return val
+        }
+        if let arr = val as? [Any] {
+            return arr.compactMap { sanitizePlistValue($0) }
+        }
+        if let dict = val as? [String: Any] {
+            var out: [String: Any] = [:]
+            for (k, v) in dict {
+                if let clean = sanitizePlistValue(v) {
+                    out[k] = clean
+                }
+            }
+            return out
+        }
+        return nil
+    }
+
+    func exportKeychainItems(forContainerFolder folderName: String) -> [[String: Any]] {
+        let classes: [(CFString, String)] = [
+            (kSecClassGenericPassword, "genp"),
+            (kSecClassInternetPassword, "inet"),
+        ]
+        var exported: [[String: Any]] = []
+        for (secClass, tag) in classes {
+            let query: [String: Any] = [
+                kSecClass as String: secClass,
+                "alis": folderName,
+                kSecReturnAttributes as String: true,
+                kSecReturnData as String: true,
+                kSecMatchLimit as String: kSecMatchLimitAll,
+            ]
+            var result: AnyObject?
+            let status = SecItemCopyMatching(query as CFDictionary, &result)
+            guard status == errSecSuccess, let rows = result as? [[String: Any]] else {
+                continue
+            }
+            let skipKeys: Set<String> = [
+                kSecAttrAccessGroup as String,
+                kSecAttrCreationDate as String,
+                kSecAttrModificationDate as String,
+                "alis",
+                "m_Limit",
+                "cdat",
+                "mdat",
+                "agrp",
+            ]
+            for row in rows {
+                var clean: [String: Any] = ["_slSecClass": tag]
+                for (k, v) in row where !skipKeys.contains(k) {
+                    if let safeVal = sanitizePlistValue(v) {
+                        clean[k] = safeVal
+                    }
+                }
+                exported.append(clean)
+            }
+        }
+        return exported
+    }
+
+    func restoreKeychainItems(_ items: [[String: Any]], toContainerFolder folderName: String, keychainGroupId: Int) {
+        LCUtils.removeAppKeychain(dataUUID: folderName)
+        guard !items.isEmpty else { return }
+
+        let team = LCSharedUtils.teamIdentifier() ?? ""
+        let accessGroup: String? = team.isEmpty ? nil : (
+            keychainGroupId <= 0
+            ? "\(team).com.kdt.livecontainer.shared"
+            : "\(team).com.kdt.livecontainer.shared.\(keychainGroupId)"
+        )
+
+        for raw in items {
+            let tag = (raw["_slSecClass"] as? String) ?? "genp"
+            let secClass: CFString = (tag == "inet") ? kSecClassInternetPassword : kSecClassGenericPassword
+            var item: [String: Any] = [:]
+            for (k, v) in raw where k != "_slSecClass" {
+                item[k] = v
+            }
+            item[kSecClass as String] = secClass
+            item["alis"] = folderName
+            if let accessGroup {
+                item[kSecAttrAccessGroup as String] = accessGroup
+            }
+            SecItemDelete(item as CFDictionary)
+            let status = SecItemAdd(item as CFDictionary, nil)
+            if status == errSecParam || status == errSecMissingEntitlement {
+                var fallback = item
+                fallback.removeValue(forKey: kSecAttrAccessGroup as String)
+                SecItemDelete(fallback as CFDictionary)
+                _ = SecItemAdd(fallback as CFDictionary, nil)
+            }
+        }
+    }
+
+    // MARK: - Rust Streaming Zip Helpers
+
+    private func runRustZipCreate(srcDir: URL, destZip: URL, skipCsv: String) throws {
+        var outMsgPtr: UnsafeMutablePointer<CChar>? = nil
+        let rc = srcDir.path.withCString { srcC in
+            destZip.path.withCString { dstC in
+                skipCsv.withCString { skipC in
+                    sl_backup_create_zip(srcC, dstC, skipC, &outMsgPtr)
+                }
+            }
+        }
+        let msg: String
+        if let outMsgPtr {
+            msg = String(cString: outMsgPtr)
+            sl_string_free(outMsgPtr)
+        } else {
+            msg = rc == 0 ? "OK" : "فشل ضغط النسخة الاحتياطية."
+        }
+        if rc != 0 {
+            throw NSError(domain: "SLBackup", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: msg])
+        }
+    }
+
+    private func runRustZipExtract(srcZip: URL, destDir: URL) throws {
+        var outMsgPtr: UnsafeMutablePointer<CChar>? = nil
+        let rc = srcZip.path.withCString { srcC in
+            destDir.path.withCString { dstC in
+                sl_backup_extract_zip(srcC, dstC, &outMsgPtr)
+            }
+        }
+        let msg: String
+        if let outMsgPtr {
+            msg = String(cString: outMsgPtr)
+            sl_string_free(outMsgPtr)
+        } else {
+            msg = rc == 0 ? "OK" : "فشل فك ضغط النسخة الاحتياطية."
+        }
+        if rc != 0 {
+            throw NSError(domain: "SLBackup", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: msg])
+        }
+    }
+
+    // MARK: - Per-Container Backup & Restore
+
+    func backupContainer(_ container: LCContainer, label: String) async throws -> URL {
+        if let usingLC = LCSharedUtils.getContainerUsingLCScheme(withFolderName: container.folderName) {
+            throw NSError(domain: "SLBackup", code: 2, userInfo: [NSLocalizedDescriptionKey: "lc.container.inUseBy %@".localizeWithFormat(usingLC)])
+        }
+
+        await MainActor.run {
+            self.isBusy = true
+            self.busyText = "جاري إنشاء نسخة احتياطية للحاوية..."
+        }
+        defer {
+            Task { @MainActor in
+                self.isBusy = false
+                self.busyText = ""
+            }
+        }
+
+        let df = DateFormatter()
+        df.dateFormat = "yyyyMMdd_HHmmss"
+        let rawName = "\(label)_\(container.name)"
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .replacingOccurrences(of: " ", with: "_")
+        let safePrefix = String(rawName.prefix(40))
+        let destURL = backupsDirectory.appendingPathComponent("\(safePrefix)_\(df.string(from: Date())).slbackup")
+        let metaURL = container.containerURL.appendingPathComponent("_SLContainerBackupMeta.plist")
+
+        let keychainItems = exportKeychainItems(forContainerFolder: container.folderName)
+        let metaDict: [String: Any] = [
+            "kind": "container",
+            "folderName": container.folderName,
+            "containerName": container.name,
+            "appIdentifier": container.appIdentifier ?? "",
+            "createdAt": Date(),
+            "keychainItems": keychainItems,
+        ]
+        if let data = try? PropertyListSerialization.data(fromPropertyList: metaDict, format: .binary, options: 0) {
+            try? data.write(to: metaURL, options: .atomic)
+        }
+        defer {
+            try? FileManager.default.removeItem(at: metaURL)
+        }
+
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    try self.runRustZipCreate(
+                        srcDir: container.containerURL,
+                        destZip: destURL,
+                        skipCsv: "Library/Caches,tmp"
+                    )
+                    cont.resume()
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+
+        refreshBackupList()
+        return destURL
+    }
+
+    func restoreContainer(_ container: LCContainer, from backupURL: URL) async throws {
+        if let usingLC = LCSharedUtils.getContainerUsingLCScheme(withFolderName: container.folderName) {
+            throw NSError(domain: "SLBackup", code: 2, userInfo: [NSLocalizedDescriptionKey: "lc.container.inUseBy %@".localizeWithFormat(usingLC)])
+        }
+
+        await MainActor.run {
+            self.isBusy = true
+            self.busyText = "جاري استعادة بيانات الحاوية..."
+        }
+        defer {
+            Task { @MainActor in
+                self.isBusy = false
+                self.busyText = ""
+            }
+        }
+
+        let fm = FileManager.default
+        let stagingDir = fm.temporaryDirectory.appendingPathComponent("SLRestore_\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? fm.removeItem(at: stagingDir)
+        }
+
+        let didAccess = backupURL.startAccessingSecurityScopedResource()
+        defer {
+            if didAccess { backupURL.stopAccessingSecurityScopedResource() }
+        }
+
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    try self.runRustZipExtract(srcZip: backupURL, destDir: stagingDir)
+                    cont.resume()
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+
+        // Handle archives wrapped in a single parent directory
+        var payloadRoot = stagingDir
+        let topEntries = (try? fm.contentsOfDirectory(at: stagingDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+        if topEntries.count == 1,
+           let only = topEntries.first,
+           (try? only.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+           only.lastPathComponent != "Documents",
+           only.lastPathComponent != "Library" {
+            payloadRoot = only
+        }
+
+        let metaURL = payloadRoot.appendingPathComponent("_SLContainerBackupMeta.plist")
+        var restoredKeychain: [[String: Any]] = []
+        if fm.fileExists(atPath: metaURL.path),
+           let data = try? Data(contentsOf: metaURL),
+           let dict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+           let kc = dict["keychainItems"] as? [[String: Any]] {
+            restoredKeychain = kc
+        }
+
+        let targetRoot = container.containerURL
+        try fm.createDirectory(at: targetRoot, withIntermediateDirectories: true)
+
+        for existing in try fm.contentsOfDirectory(at: targetRoot, includingPropertiesForKeys: nil) {
+            if existing.lastPathComponent == "LCContainerInfo.plist" { continue }
+            try fm.removeItem(at: existing)
+        }
+
+        for item in try fm.contentsOfDirectory(at: payloadRoot, includingPropertiesForKeys: nil) {
+            let name = item.lastPathComponent
+            if name == "LCContainerInfo.plist" || name == "_SLContainerBackupMeta.plist" || name == "__MACOSX" {
+                continue
+            }
+            let dest = targetRoot.joinOrAppend(name)
+            if fm.fileExists(atPath: dest.path) {
+                try fm.removeItem(at: dest)
+            }
+            try fm.moveItem(at: item, to: dest)
+        }
+
+        restoreKeychainItems(restoredKeychain, toContainerFolder: container.folderName, keychainGroupId: container.keychainGroupId)
+    }
+
+    // MARK: - Full Container Backup & Restore
+
+    func createFullBackup(includeApps: Bool) async throws -> URL {
+        await MainActor.run {
+            self.isBusy = true
+            self.busyText = includeApps ? "جاري عمل نسخة احتياطية شاملة..." : "جاري نسخ بيانات جميع التطبيقات..."
+        }
+        defer {
+            Task { @MainActor in
+                self.isBusy = false
+                self.busyText = ""
+            }
+        }
+
+        let df = DateFormatter()
+        df.dateFormat = "yyyyMMdd_HHmmss"
+        let prefix = includeApps ? "SideLink_Full_" : "SideLink_DataOnly_"
+        let destURL = backupsDirectory.appendingPathComponent("\(prefix)\(df.string(from: Date())).slbackup")
+
+        var containerKeychains: [String: Any] = [:]
+        for app in DataManager.shared.model.apps + DataManager.shared.model.hiddenApps {
+            for c in app.uiContainers {
+                let items = exportKeychainItems(forContainerFolder: c.folderName)
+                if !items.isEmpty {
+                    containerKeychains[c.folderName] = [
+                        "keychainGroupId": c.keychainGroupId,
+                        "items": items,
+                    ]
+                }
+            }
+        }
+
+        let metaURL = LCPath.docPath.appendingPathComponent("_SLFullBackupMeta.plist")
+        let metaDict: [String: Any] = [
+            "kind": "full",
+            "includeApps": includeApps,
+            "createdAt": Date(),
+            "containersKeychain": containerKeychains,
+        ]
+        if let data = try? PropertyListSerialization.data(fromPropertyList: metaDict, format: .binary, options: 0) {
+            try? data.write(to: metaURL, options: .atomic)
+        }
+        defer {
+            try? FileManager.default.removeItem(at: metaURL)
+        }
+
+        var skips = "SideLinkBackups,SideLinkRenewStore,SideLinkPairing,Library/Caches,tmp,cert.p12,pass.txt,SideLinkRemotePairing.plist,ALTPairingFile.plist"
+        if !includeApps {
+            skips += ",Applications"
+        }
+
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    try self.runRustZipCreate(srcDir: LCPath.docPath, destZip: destURL, skipCsv: skips)
+                    cont.resume()
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+
+        refreshBackupList()
+        return destURL
+    }
+
+    func restoreFullBackup(from backupURL: URL) async throws {
+        await MainActor.run {
+            self.isBusy = true
+            self.busyText = "جاري استعادة النسخة الاحتياطية..."
+        }
+        defer {
+            Task { @MainActor in
+                self.isBusy = false
+                self.busyText = ""
+            }
+        }
+
+        let fm = FileManager.default
+        let stagingDir = fm.temporaryDirectory.appendingPathComponent("SLFullRestore_\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? fm.removeItem(at: stagingDir)
+        }
+
+        let didAccess = backupURL.startAccessingSecurityScopedResource()
+        defer {
+            if didAccess { backupURL.stopAccessingSecurityScopedResource() }
+        }
+
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    try self.runRustZipExtract(srcZip: backupURL, destDir: stagingDir)
+                    cont.resume()
+                } catch {
+                    cont.resume(throwing: error)
+                }
+            }
+        }
+
+        let protectedNames: Set<String> = [
+            "SideLinkBackups",
+            "SideLinkRenewStore",
+            "SideLinkPairing",
+            "cert.p12",
+            "pass.txt",
+            "SideLinkRemotePairing.plist",
+            "ALTPairingFile.plist",
+            "_SLFullBackupMeta.plist",
+            "__MACOSX",
+        ]
+
+        let metaURL = stagingDir.appendingPathComponent("_SLFullBackupMeta.plist")
+        var containersKeychain: [String: [String: Any]] = [:]
+        if fm.fileExists(atPath: metaURL.path),
+           let data = try? Data(contentsOf: metaURL),
+           let dict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+           let kcMap = dict["containersKeychain"] as? [String: [String: Any]] {
+            containersKeychain = kcMap
+        }
+
+        for item in try fm.contentsOfDirectory(at: stagingDir, includingPropertiesForKeys: nil) {
+            let name = item.lastPathComponent
+            if protectedNames.contains(name) { continue }
+            let dest = LCPath.docPath.appendingPathComponent(name)
+            if fm.fileExists(atPath: dest.path) {
+                try fm.removeItem(at: dest)
+            }
+            try fm.moveItem(at: item, to: dest)
+        }
+
+        for (folderName, entry) in containersKeychain {
+            let groupId = (entry["keychainGroupId"] as? Int) ?? -1
+            let items = (entry["items"] as? [[String: Any]]) ?? []
+            restoreKeychainItems(items, toContainerFolder: folderName, keychainGroupId: groupId)
+        }
+    }
+
+    // MARK: - UI Presentation Helpers (Share & Pick Backup File)
+
+    @MainActor
+    static func topmostViewController() -> UIViewController? {
+        let scene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive } ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        var vc = scene?.windows.first { $0.isKeyWindow }?.rootViewController ?? scene?.windows.first?.rootViewController
+        while let presented = vc?.presentedViewController {
+            vc = presented
+        }
+        return vc
+    }
+
+    @MainActor
+    func shareFile(_ url: URL) {
+        guard let vc = Self.topmostViewController() else { return }
+        let activity = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        if let pop = activity.popoverPresentationController {
+            pop.sourceView = vc.view
+            pop.sourceRect = CGRect(x: vc.view.bounds.midX, y: vc.view.bounds.midY, width: 1, height: 1)
+        }
+        vc.present(activity, animated: true)
+    }
+
+    @MainActor
+    func pickBackupFile(onPicked: @escaping (URL) -> Void) {
+        guard let vc = Self.topmostViewController() else { return }
+        var types: [UTType] = [.zip, .data]
+        if let slType = UTType(filenameExtension: "slbackup") {
+            types.insert(slType, at: 0)
+        }
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
+        picker.allowsMultipleSelection = false
+        let delegate = SLBackupPickerDelegate { urls in
+            if let first = urls.first {
+                onPicked(first)
+            }
+        }
+        objc_setAssociatedObject(picker, &SLBackupPickerDelegate.assocKey, delegate, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        picker.delegate = delegate
+        vc.present(picker, animated: true)
+    }
+}
+
+private extension URL {
+    func joinOrAppend(_ component: String) -> URL {
+        appendingPathComponent(component)
+    }
+}
+
+private final class SLBackupPickerDelegate: NSObject, UIDocumentPickerDelegate {
+    static var assocKey: UInt8 = 0
+    let onDone: ([URL]) -> Void
+
+    init(onDone: @escaping ([URL]) -> Void) {
+        self.onDone = onDone
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        onDone(urls)
     }
 }

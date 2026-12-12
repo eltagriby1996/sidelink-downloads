@@ -56,6 +56,19 @@ int32_t sl_self_renew_install(
     char **out_message
 );
 
+int32_t sl_backup_create_zip(
+    const char *src_dir,
+    const char *dest_zip,
+    const char *skip_prefixes_csv,
+    char **out_message
+);
+
+int32_t sl_backup_extract_zip(
+    const char *src_zip,
+    const char *dest_dir,
+    char **out_message
+);
+
 #ifdef __cplusplus
 }
 #endif

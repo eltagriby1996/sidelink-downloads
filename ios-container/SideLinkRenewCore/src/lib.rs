@@ -677,12 +677,210 @@ async fn install_via_localdevvpn(
         }
     }
 
-    Err(match last_ld_err {
-        Some(ld_e) => format!(
-            "تعذر الاتصال عبر LocalDevVPN (تأكد من تشغيل LocalDevVPN وتفعيل نمط المطور). تفاصيل: {ld_e}"
-        ),
-        None => "لم يتم العثور على ملف الاقتران داخل التطبيق. أعد التثبيت مرة واحدة من برنامج الويندوز.".to_string(),
-    })
+    Err(format!(
+        "تعذر الاتصال عبر LocalDevVPN (تأكد من تشغيل LocalDevVPN وتفعيل نمط المطور). تفاصيل: {}",
+        last_ld_err.unwrap_or_else(|| "لم يتم العثور على ملف الاقتران".to_string())
+    ))
+}
+
+fn should_skip_backup_rel(rel: &str, skip_prefixes: &[String]) -> bool {
+    let norm = rel.replace('\\', "/");
+    for prefix in skip_prefixes {
+        let p = prefix.trim().trim_matches('/');
+        if p.is_empty() {
+            continue;
+        }
+        if norm == p || norm.starts_with(&format!("{p}/")) || norm.ends_with(&format!("/{p}")) || norm.contains(&format!("/{p}/")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn zip_dir_recursive(
+    base: &Path,
+    current: &Path,
+    writer: &mut zip::ZipWriter<std::io::BufWriter<std::fs::File>>,
+    skip_prefixes: &[String],
+    file_count: &mut u64,
+) -> Result<(), String> {
+    let entries = std::fs::read_dir(current).map_err(|e| format!("فشل قراءة المجلد: {e}"))?;
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("خطأ في قراءة عنصر: {e}"))?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| format!("خطأ قراءة بيانات الملف: {e}"))?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(base)
+            .map_err(|e| format!("مسار نسبي غير صالح: {e}"))?
+            .to_string_lossy()
+            .replace('\\', "/");
+
+        if should_skip_backup_rel(&rel, skip_prefixes) {
+            continue;
+        }
+
+        if meta.is_dir() {
+            let dir_name = if rel.ends_with('/') {
+                rel.clone()
+            } else {
+                format!("{rel}/")
+            };
+            let _ = writer.add_directory(dir_name, options);
+            zip_dir_recursive(base, &path, writer, skip_prefixes, file_count)?;
+        } else if meta.is_file() {
+            writer
+                .start_file(&rel, options)
+                .map_err(|e| format!("فشل إضافة الملف ({rel}): {e}"))?;
+            let mut f = std::fs::File::open(&path)
+                .map_err(|e| format!("تعذر فتح الملف ({rel}): {e}"))?;
+            std::io::copy(&mut f, writer)
+                .map_err(|e| format!("فشل ضغط الملف ({rel}): {e}"))?;
+            *file_count += 1;
+        }
+    }
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_backup_create_zip(
+    src_dir: *const c_char,
+    dest_zip: *const c_char,
+    skip_prefixes_csv: *const c_char,
+    out_message: *mut *mut c_char,
+) -> i32 {
+    let src_str = unsafe { read_cstr(src_dir) };
+    let dst_str = unsafe { read_cstr(dest_zip) };
+    let skip_csv = unsafe { read_cstr(skip_prefixes_csv) };
+
+    let src = PathBuf::from(&src_str);
+    let dst = PathBuf::from(&dst_str);
+
+    if !src.exists() || !src.is_dir() {
+        unsafe { write_out(out_message, "مجلد البيانات المصدر غير موجود.".to_string()) };
+        return 1;
+    }
+    if let Some(parent) = dst.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    let tmp_dst = PathBuf::from(format!("{dst_str}.tmp"));
+    let _ = std::fs::remove_file(&tmp_dst);
+
+    let skip_prefixes: Vec<String> = skip_csv
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let res = (|| -> Result<u64, String> {
+        let file = std::fs::File::create(&tmp_dst)
+            .map_err(|e| format!("تعذر إنشاء ملف النسخة الاحتياطية: {e}"))?;
+        let buf = std::io::BufWriter::with_capacity(64 * 1024, file);
+        let mut writer = zip::ZipWriter::new(buf);
+        let mut count = 0u64;
+        zip_dir_recursive(&src, &src, &mut writer, &skip_prefixes, &mut count)?;
+        writer
+            .finish()
+            .map_err(|e| format!("فشل إغلاق أرشيف النسخة الاحتياطية: {e}"))?;
+        if dst.exists() {
+            let _ = std::fs::remove_file(&dst);
+        }
+        std::fs::rename(&tmp_dst, &dst)
+            .map_err(|e| format!("فشل حفظ ملف النسخة الاحتياطية: {e}"))?;
+        Ok(count)
+    })();
+
+    match res {
+        Ok(count) => {
+            unsafe {
+                write_out(
+                    out_message,
+                    format!("تم إنشاء النسخة الاحتياطية بنجاح ({count} ملف)."),
+                )
+            };
+            0
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_dst);
+            unsafe { write_out(out_message, e) };
+            1
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sl_backup_extract_zip(
+    src_zip: *const c_char,
+    dest_dir: *const c_char,
+    out_message: *mut *mut c_char,
+) -> i32 {
+    let src_str = unsafe { read_cstr(src_zip) };
+    let dst_str = unsafe { read_cstr(dest_dir) };
+
+    let src = PathBuf::from(&src_str);
+    let dst = PathBuf::from(&dst_str);
+
+    if !src.exists() || !src.is_file() {
+        unsafe { write_out(out_message, "ملف النسخة الاحتياطية غير موجود.".to_string()) };
+        return 1;
+    }
+
+    let res = (|| -> Result<u64, String> {
+        std::fs::create_dir_all(&dst)
+            .map_err(|e| format!("تعذر إنشاء مجلد الاستعادة: {e}"))?;
+        let file = std::fs::File::open(&src)
+            .map_err(|e| format!("تعذر فتح ملف النسخة الاحتياطية: {e}"))?;
+        let mut archive = zip::ZipArchive::new(std::io::BufReader::new(file))
+            .map_err(|e| format!("ملف النسخة الاحتياطية تالف أو غير صالح: {e}"))?;
+
+        let mut restored = 0u64;
+        for i in 0..archive.len() {
+            let mut entry = archive
+                .by_index(i)
+                .map_err(|e| format!("فشل قراءة عنصر من الأرشيف: {e}"))?;
+            let Some(rel_path) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+                continue;
+            };
+            let out_path = dst.join(rel_path);
+            if entry.is_dir() {
+                std::fs::create_dir_all(&out_path)
+                    .map_err(|e| format!("فشل إنشاء مجلد أثناء الاستعادة: {e}"))?;
+            } else {
+                if let Some(parent) = out_path.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("فشل إنشاء مسار الملف: {e}"))?;
+                }
+                let mut outfile = std::fs::File::create(&out_path)
+                    .map_err(|e| format!("فشل كتابة الملف المستعاد: {e}"))?;
+                std::io::copy(&mut entry, &mut outfile)
+                    .map_err(|e| format!("فشل استخراج الملف: {e}"))?;
+                restored += 1;
+            }
+        }
+        Ok(restored)
+    })();
+
+    match res {
+        Ok(count) => {
+            unsafe {
+                write_out(
+                    out_message,
+                    format!("تمت استعادة النسخة الاحتياطية بنجاح ({count} ملف)."),
+                )
+            };
+            0
+        }
+        Err(e) => {
+            unsafe { write_out(out_message, e) };
+            1
+        }
+    }
 }
 
 async fn install_via_remote_pairing(

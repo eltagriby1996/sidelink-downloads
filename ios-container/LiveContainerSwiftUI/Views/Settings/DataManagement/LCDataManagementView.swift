@@ -31,6 +31,9 @@ struct LCDataManagementView : View {
     @State var successInfo = ""
     
     @EnvironmentObject private var sharedModel : SharedModel
+    @ObservedObject private var backupManager = SLBackupManager.shared
+    @StateObject private var fullRestoreAlert = YesNoHelper()
+    @State private var pendingFullRestoreURL: URL? = nil
     
     init() {
         _folderPaths = State(initialValue: [
@@ -43,6 +46,77 @@ struct LCDataManagementView : View {
     var body: some View {
     
         Form {
+            Section {
+                Button {
+                    Task { await runFullBackup(includeApps: false) }
+                } label: {
+                    HStack {
+                        Label("نسخ احتياطي لبيانات كل التطبيقات (سريع)", systemImage: "externaldrive.fill.badge.plus")
+                        if backupManager.isBusy {
+                            Spacer()
+                            ProgressView()
+                        }
+                    }
+                }
+                .disabled(backupManager.isBusy)
+
+                Button {
+                    Task { await runFullBackup(includeApps: true) }
+                } label: {
+                    Label("نسخ احتياطي شامل (البيانات + التطبيقات)", systemImage: "archivebox.fill")
+                }
+                .disabled(backupManager.isBusy)
+
+                Button {
+                    backupManager.pickBackupFile { picked in
+                        Task { await confirmFullRestore(from: picked) }
+                    }
+                } label: {
+                    Label("استيراد / استعادة نسخة احتياطية من الملفات (Files)", systemImage: "arrow.counterclockwise.circle.fill")
+                }
+                .disabled(backupManager.isBusy)
+
+                if !backupManager.savedBackups.isEmpty {
+                    ForEach(backupManager.savedBackups) { item in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.name)
+                                    .font(.caption.bold())
+                                    .lineLimit(1)
+                                Text(item.sizeText)
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            Button {
+                                backupManager.shareFile(item.url)
+                            } label: {
+                                Image(systemName: "square.and.arrow.up")
+                            }
+                            .buttonStyle(.borderless)
+                            if item.isFullBackup {
+                                Button("استعادة") {
+                                    Task { await confirmFullRestore(from: item.url) }
+                                }
+                                .buttonStyle(.bordered)
+                                .font(.caption)
+                                .disabled(backupManager.isBusy)
+                            }
+                        }
+                    }
+                    .onDelete { idxSet in
+                        for idx in idxSet {
+                            let item = backupManager.savedBackups[idx]
+                            try? backupManager.deleteBackup(item)
+                        }
+                    }
+                }
+            } header: {
+                Text("النسخ الاحتياطي والاستعادة (Backup)")
+            } footer: {
+                Text("يتم حفظ النسخ في مجلد SideLinkBackups بصيغة .slbackup شاملة لبيانات الألعاب والتطبيقات وتسجيلات الدخول (Keychain).")
+            }
+
             Section {
                 if sharedModel.multiLCStatus != 2 {
                     Button {
@@ -188,8 +262,21 @@ struct LCDataManagementView : View {
 } message: {
     Text("lc.settings.cleanCacheConfirm".loc) 
 }
+        .alert("استعادة نسخة احتياطية", isPresented: $fullRestoreAlert.show) {
+            Button(role: .destructive) {
+                fullRestoreAlert.close(result: true)
+            } label: {
+                Text("استعادة الآن")
+            }
+            Button("lc.common.cancel".loc, role: .cancel) {
+                fullRestoreAlert.close(result: false)
+            }
+        } message: {
+            Text("سيتم استعادة البيانات من (\(pendingFullRestoreURL?.lastPathComponent ?? "")) مع الحفاظ على اشتراك التجديد وملفات الاقتران. هل تريد المتابعة؟")
+        }
 
         .onAppear {
+            backupManager.refreshBackupList()
             onAppearFunc()
         }
     }
@@ -485,6 +572,41 @@ struct LCDataManagementView : View {
     func clearIconCache() async {
         for app in sharedModel.apps {
             app.appInfo.clearIconCache()
+        }
+    }
+
+    func runFullBackup(includeApps: Bool) async {
+        do {
+            let url = try await backupManager.createFullBackup(includeApps: includeApps)
+            await MainActor.run {
+                backupManager.shareFile(url)
+                successInfo = "تم إنشاء النسخة الاحتياطية بنجاح: \(url.lastPathComponent)"
+                successShow = true
+            }
+        } catch {
+            await MainActor.run {
+                errorInfo = error.localizedDescription
+                errorShow = true
+            }
+        }
+    }
+
+    func confirmFullRestore(from url: URL) async {
+        pendingFullRestoreURL = url
+        guard let ans = await fullRestoreAlert.open(), ans else {
+            return
+        }
+        do {
+            try await backupManager.restoreFullBackup(from: url)
+            await MainActor.run {
+                successInfo = "تمت استعادة النسخة الاحتياطية بنجاح! أعد تشغيل التطبيق لتطبيق التغييرات."
+                successShow = true
+            }
+        } catch {
+            await MainActor.run {
+                errorInfo = error.localizedDescription
+                errorShow = true
+            }
         }
     }
 

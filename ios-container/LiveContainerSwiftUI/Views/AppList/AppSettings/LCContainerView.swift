@@ -22,6 +22,9 @@ struct LCContainerView : View {
     let delegate : LCContainerViewDelegate
     @Binding var uiDefaultDataFolder : String?
     @State var settingsBundle : Bundle? = nil
+    @ObservedObject private var backupManager = SLBackupManager.shared
+    @StateObject private var restoreConfirmAlert = YesNoHelper()
+    @State private var pendingRestoreURL: URL? = nil
     
     @StateObject private var removeContainerAlert = YesNoHelper()
     @StateObject private var deleteDataAlert = YesNoHelper()
@@ -112,6 +115,53 @@ struct LCContainerView : View {
                                 }
                         }
                     }
+                }
+
+                Section {
+                    if inUse {
+                        Text("lc.container.inUse".loc)
+                            .foregroundStyle(.gray)
+                        
+                    } else {
+                        Button {
+                            Task { await createContainerBackup() }
+                        } label: {
+                            HStack {
+                                Label("حفظ ومشاركة نسخة احتياطية للبيانات", systemImage: "externaldrive.badge.plus")
+                                if backupManager.isBusy {
+                                    Spacer()
+                                    ProgressView()
+                                }
+                            }
+                        }
+                        .disabled(backupManager.isBusy)
+
+                        Button {
+                            backupManager.pickBackupFile { picked in
+                                Task { await confirmAndRestore(from: picked) }
+                            }
+                        } label: {
+                            Label("استعادة نسخة احتياطية من الملفات (Files)", systemImage: "arrow.counterclockwise.circle")
+                        }
+                        .disabled(backupManager.isBusy)
+
+                        if !backupManager.savedBackups.filter({ !$0.isFullBackup }).isEmpty {
+                            Menu {
+                                ForEach(backupManager.savedBackups.filter { !$0.isFullBackup }) { item in
+                                    Button("\(item.name) (\(item.sizeText))") {
+                                        Task { await confirmAndRestore(from: item.url) }
+                                    }
+                                }
+                            } label: {
+                                Label("استعادة من النسخ المحفوظة (\(backupManager.savedBackups.filter { !$0.isFullBackup }.count))", systemImage: "tray.and.arrow.down")
+                            }
+                            .disabled(backupManager.isBusy)
+                        }
+                    }
+                } header: {
+                    Text("النسخ الاحتياطي ونقل البيانات")
+                } footer: {
+                    Text("يحفظ بيانات اللعبة/التطبيق وتسجيل الدخول (Keychain) في ملف .slbackup يمكنك استعادته في أي حاوية أخرى.")
                 }
 
                 Section {
@@ -222,7 +272,20 @@ struct LCContainerView : View {
         } message: {
             Text("lc.container.removeKeychainDesc".loc)
         }
+        .alert("استعادة نسخة احتياطية", isPresented: $restoreConfirmAlert.show) {
+            Button(role: .destructive) {
+                restoreConfirmAlert.close(result: true)
+            } label: {
+                Text("استعادة واستبدال البيانات")
+            }
+            Button("lc.common.cancel".loc, role: .cancel) {
+                restoreConfirmAlert.close(result: false)
+            }
+        } message: {
+            Text("سيتم استبدال بيانات الحاوية الحالية بالبيانات الموجودة داخل النسخة الاحتياطية (\(pendingRestoreURL?.lastPathComponent ?? "")). هل أنت متأكد؟")
+        }
         .onAppear() {
+            backupManager.refreshBackupList()
             container.reloadInfoPlist()
             if let spoofedIDFV = container.spoofedIdentifier {
                 typingIDFV = spoofedIDFV
@@ -329,6 +392,42 @@ struct LCContainerView : View {
         } catch {
             errorInfo = error.localizedDescription
             errorShow = true
+        }
+    }
+
+    func createContainerBackup() async {
+        do {
+            let appLabel = delegate.getBundleId()
+            let url = try await backupManager.backupContainer(container, label: appLabel)
+            await MainActor.run {
+                backupManager.shareFile(url)
+                successInfo = "تم حفظ النسخة الاحتياطية: \(url.lastPathComponent)"
+                successShow = true
+            }
+        } catch {
+            await MainActor.run {
+                errorInfo = error.localizedDescription
+                errorShow = true
+            }
+        }
+    }
+
+    func confirmAndRestore(from url: URL) async {
+        pendingRestoreURL = url
+        guard let ans = await restoreConfirmAlert.open(), ans else {
+            return
+        }
+        do {
+            try await backupManager.restoreContainer(container, from: url)
+            await MainActor.run {
+                successInfo = "تمت استعادة بيانات الحاوية بنجاح!"
+                successShow = true
+            }
+        } catch {
+            await MainActor.run {
+                errorInfo = error.localizedDescription
+                errorShow = true
+            }
         }
     }
 }
