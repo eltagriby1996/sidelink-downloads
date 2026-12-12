@@ -454,7 +454,7 @@ final class SLProManager: ObservableObject {
         let udid = resolveDeviceUdid()
 
         guard !activeKey.isEmpty else {
-            let msg = "يرجى إدخال كود اشتراك SideLink Pro (يوم / أسبوع / شهر) لتفعيل التجديد الذاتي."
+            let msg = "التجديد الذاتي من الموبايل يتطلب اشتراك — أدخل كود الاشتراك (يوم / أسبوع / شهر) للتفعيل."
             await MainActor.run {
                 isChecking = false
                 isAuthorized = false
@@ -497,7 +497,7 @@ final class SLProManager: ObservableObject {
             }
 
             let valid = (json["valid"] as? Bool) ?? false
-            let reason = (json["reason"] as? String) ?? (valid ? "اشتراك Pro ساري والخدمة مفعلة." : "انتهت صلاحية الاشتراك.")
+            let reason = (json["reason"] as? String) ?? (valid ? "الاشتراك ساري والتجديد الذاتي مفعل." : "انتهت صلاحية الاشتراك.")
             let expIso = json["expiresAt"] as? String
             let days = json["daysRemaining"] as? Int
             let hours = json["hoursRemaining"] as? Int
@@ -837,13 +837,13 @@ final class SLProManager: ObservableObject {
 @available(iOS 16.0, *)
 struct SideLinkSelfRenewIntent: AppIntent {
     static var title: LocalizedStringResource = "تجديد SideLink التلقائي"
-    static var description = IntentDescription("يتحقق من اشتراك SideLink Pro ويجدد الشهادة والتطبيقات تلقائياً عبر LocalDevVPN.")
+    static var description = IntentDescription("يتحقق من اشتراك التجديد الذاتي ويجدد شهادة وتطبيق SideLink تلقائياً عبر LocalDevVPN.")
     static var openAppWhenRun: Bool = false
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let auth = await SLProManager.shared.verifySubscription()
         guard auth.authorized else {
-            return .result(dialog: IntentDialog("اشتراك Pro غير مفعل: \(auth.message)"))
+            return .result(dialog: IntentDialog("التجديد يتطلب اشتراك مفعل: \(auth.message)"))
         }
         let result = await SLProManager.shared.runNativeSelfRenew()
         return .result(dialog: IntentDialog("\(result.message)"))
@@ -872,9 +872,9 @@ struct SLProRenewalSheet: View {
                                 .font(.title2)
                         }
                         VStack(alignment: .leading, spacing: 3) {
-                            Text("SideLink Pro Self-Renew")
+                            Text("التجديد الذاتي للشهادة والتطبيق")
                                 .font(.headline)
-                            Text(proManager.isAuthorized ? "الاشتراك ساري (\(proManager.remainingText))" : "أدخل كود الاشتراك لتفعيل التجديد من الآيفون")
+                            Text(proManager.isAuthorized ? "الاشتراك ساري (\(proManager.remainingText)) — التجديد مفعل ✅" : "يتطلب اشتراك — أدخل كود التفعيل لتجديد الشهادة من الموبايل")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                         }
@@ -892,7 +892,7 @@ struct SLProRenewalSheet: View {
                         }
                     }
                 } header: {
-                    Text("حالة اشتراك Pro")
+                    Text("اشتراك التجديد الذاتي")
                 }
 
                 Section {
@@ -1085,7 +1085,7 @@ struct SLProRenewalSheet: View {
                     Text("أتمتة التجديد بضغطة واحدة")
                 }
             }
-            .navigationTitle("SideLink Pro")
+            .navigationTitle("التجديد الذاتي")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {

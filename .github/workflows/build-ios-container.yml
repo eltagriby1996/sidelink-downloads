@@ -104,33 +104,23 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Package Standard SideLinkContainer.ipa
+      - name: Package Unified SideLinkContainer.ipa (Built-in Self-Renew)
         run: |
+          set -e
           mkdir -p build/ipa/Payload
           ls -la build/SideLinkContainer.xcarchive/Products/Applications
           cp -r build/SideLinkContainer.xcarchive/Products/Applications/*.app build/ipa/Payload/
           rm -rf build/ipa/Payload/*.app/Frameworks/SideStoreSupport.framework || true
-          cd build/ipa
-          zip -r ../SideLinkContainer.ipa Payload -x "._*" -x ".DS_Store" -x "__MACOSX"
-          cd ../..
-          ls -lh build/SideLinkContainer.ipa
-
-      - name: Package SideLinkContainer-Pro.ipa (Native Self-Renew)
-        run: |
-          set -e
-          mkdir -p build/ipa-pro/Payload
-          cp -r build/SideLinkContainer.xcarchive/Products/Applications/*.app build/ipa-pro/Payload/
-          rm -rf build/ipa-pro/Payload/*.app/Frameworks/SideStoreSupport.framework || true
-          APP_BUNDLE=$(ls -d build/ipa-pro/Payload/*.app | head -n 1)
+          APP_BUNDLE=$(ls -d build/ipa/Payload/*.app | head -n 1)
 
           /usr/libexec/PlistBuddy -c 'Delete :SLProEdition' "$APP_BUNDLE/Info.plist" 2>/dev/null || true
           /usr/libexec/PlistBuddy -c 'Add :SLProEdition bool true' "$APP_BUNDLE/Info.plist"
 
-          find build/ipa-pro/Payload -type d -name "_CodeSignature" -exec rm -rf {} + || true
-          cd build/ipa-pro
-          zip -r ../SideLinkContainer-Pro.ipa Payload -x "._*" -x ".DS_Store" -x "__MACOSX"
+          find build/ipa/Payload -type d -name "_CodeSignature" -exec rm -rf {} + || true
+          cd build/ipa
+          zip -r ../SideLinkContainer.ipa Payload -x "._*" -x ".DS_Store" -x "__MACOSX"
           cd ../..
-          ls -lh build/SideLinkContainer-Pro.ipa
+          ls -lh build/SideLinkContainer.ipa
 
       - name: Upload SideLinkContainer.ipa Artifact
         uses: actions/upload-artifact@v4
@@ -139,29 +129,12 @@ jobs:
           path: build/SideLinkContainer.ipa
           retention-days: 30
 
-      - name: Upload SideLinkContainer-Pro.ipa Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: SideLinkContainer-Pro-ipa
-          path: build/SideLinkContainer-Pro.ipa
-          retention-days: 30
-
-      - name: Publish Standard GitHub Release
+      - name: Publish Unified SideLink Container GitHub Release
         continue-on-error: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create v1.0.0-container build/SideLinkContainer.ipa \
-            --title "SideLink Container iOS (Auto-Clone Edition)" \
-            --notes "SideLink iOS Container built with 1-tap App Clone, isolated multi-account Data Containers, USB P12 auto-import, and built-in SideLink Store source." \
+            --title "SideLink Container iOS (Auto-Clone + On-Device Self-Renew)" \
+            --notes "Unified SideLink iOS Container with 1-tap App Clone, isolated Data Containers, USB P12 auto-import, SideLink Store, and built-in on-device renewal (requires in-app subscription)." \
             || gh release upload v1.0.0-container build/SideLinkContainer.ipa --clobber || true
-
-      - name: Publish Pro Self-Renew GitHub Release
-        continue-on-error: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release create v1.0.0-container-pro build/SideLinkContainer-Pro.ipa \
-            --title "SideLink Container Pro (Native Self-Renew + LocalDevVPN)" \
-            --notes "SideLink Container Pro edition with native SideLinkRenewCore engine (Rust + SwiftUI) for on-device 7-day certificate renewal (LocalDevVPN + SideLink Pro Subscription)." \
-            || gh release upload v1.0.0-container-pro build/SideLinkContainer-Pro.ipa --clobber || true

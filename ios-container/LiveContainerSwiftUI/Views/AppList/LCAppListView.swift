@@ -1693,7 +1693,7 @@ private struct SLContainerDoctorSheet: View {
                     Button {
                         onOpenProRenewal()
                     } label: {
-                        Label("التجديد الذاتي Pro + LocalDevVPN", systemImage: "crown.fill")
+                        Label("التجديد الذاتي للشهادة والتطبيق + LocalDevVPN", systemImage: "arrow.triangle.2.circlepath.circle.fill")
                     }
                 }
 
